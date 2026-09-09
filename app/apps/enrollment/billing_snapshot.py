@@ -1,0 +1,188 @@
+from __future__ import annotations
+
+from datetime import datetime
+from decimal import Decimal
+from typing import Literal
+
+from apps.billing.credit_limit import resolve_credit_limit
+from apps.billing.settlement import enrollment_debt
+from apps.config.models import Configuration
+from apps.enrollment.models import Enrollment
+from apps.enrollment.schemas import AcquisitionType, QuotasResponseSchema
+from apps.enrollment.variant_matching import (
+    enrollment_matches_consumption,
+    mongo_variant_hint,
+)
+
+
+def _filter_enrollments_by_variant(
+    enrollments: list[Enrollment],
+    variant: str | None,
+) -> list[Enrollment]:
+    if variant is None or variant == "":
+        return [
+            e
+            for e in enrollments
+            if e.variant is None or e.variant == ""
+        ]
+    return [
+        e for e in enrollments if enrollment_matches_consumption(e.variant, variant)
+    ]
+
+
+async def prepaid_leftover(
+    *,
+    tenant_id: str,
+    asset: str,
+    user_id: str | None = None,
+    workspace_id: str | None = None,
+    variant: str | None = None,
+) -> Decimal:
+    """
+    Consumable balance from purchased/gifted/etc.
+
+    Supports volume-only (no expire_at), duration-only (expire_at), or both —
+    all via active enrollment window + bundle leftover.
+    """
+    now = datetime.now()
+    scope: dict[str, object] = {"tenant_id": tenant_id, "is_deleted": False}
+    if workspace_id:
+        scope["workspace_id"] = workspace_id
+    elif user_id:
+        scope["user_id"] = user_id
+
+    expire_clause = {"$or": [{"expire_at": {"$gt": now}}, {"expire_at": None}]}
+    query: dict[str, object] = {
+        **scope,
+        "status": "active",
+        "start_at": {"$lt": now},
+        "acquisition_type": {"$in": list(AcquisitionType.normal_types())},
+        "bundles.asset": asset,
+        "$and": [expire_clause, mongo_variant_hint(variant)],
+    }
+
+    enrollments = _filter_enrollments_by_variant(
+        await Enrollment.find(query).to_list(),
+        variant,
+    )
+    total = Decimal(0)
+    for enrollment in enrollments:
+        if enrollment.meta_data and enrollment.meta_data.get("settlement_only"):
+            continue
+        total += sum(
+            bundle.quota
+            for bundle in await enrollment.get_leftover_bundles()
+            if bundle.asset == asset
+        )
+    return total
+
+
+async def outstanding_debt(
+    *,
+    tenant_id: str,
+    asset: str,
+    user_id: str | None = None,
+    workspace_id: str | None = None,
+    variant: str | None = None,
+) -> Decimal:
+    """Unsettled consumption on borrowed enrollments."""
+    scope: dict[str, object] = {"tenant_id": tenant_id, "is_deleted": False}
+    if workspace_id:
+        scope["workspace_id"] = workspace_id
+    elif user_id:
+        scope["user_id"] = user_id
+
+    query: dict[str, object] = {
+        **scope,
+        "acquisition_type": AcquisitionType.borrowed,
+        "paid_at": {"$in": [None, False]},
+        "bundles.asset": asset,
+        "$and": [mongo_variant_hint(variant)],
+    }
+
+    enrollments = _filter_enrollments_by_variant(
+        await Enrollment.find(query).to_list(),
+        variant,
+    )
+    debt = Decimal(0)
+    for enrollment in enrollments:
+        debt += await enrollment_debt(enrollment, asset=asset)
+    return debt
+
+
+async def build_billing_snapshot(
+    *,
+    tenant_id: str,
+    asset: str,
+    user_id: str | None = None,
+    workspace_id: str | None = None,
+    variant: str | None = None,
+) -> QuotasResponseSchema:
+    variant = variant or None
+    postpaid = await Configuration.is_postpaid(tenant_id)
+    billing_mode: Literal["prepaid", "postpaid"] = (
+        "postpaid" if postpaid else "prepaid"
+    )
+
+    debt = Decimal(0)
+    if postpaid:
+        debt = await outstanding_debt(
+            tenant_id=tenant_id,
+            asset=asset,
+            user_id=user_id,
+            workspace_id=workspace_id,
+            variant=variant,
+        )
+        debt = max(Decimal(0), debt)
+
+    overdue_enrollments = await Enrollment.overdue_enrollments(
+        tenant_id, user_id, workspace_id=workspace_id
+    )
+    # Block usage only when past-due borrow exists *and* debt remains unsettled.
+    has_overdue = bool(overdue_enrollments) and debt > 0
+
+    leftover = max(
+        Decimal(0),
+        await prepaid_leftover(
+            tenant_id=tenant_id,
+            asset=asset,
+            user_id=user_id,
+            workspace_id=workspace_id,
+            variant=variant,
+        ),
+    )
+
+    if postpaid:
+        credit_limit = max(
+            Decimal(0),
+            await resolve_credit_limit(
+                tenant_id,
+                asset=asset,
+                user_id=user_id,
+                workspace_id=workspace_id,
+                variant=variant,
+            ),
+        )
+        remaining_headroom = max(Decimal(0), credit_limit - debt)
+        available = leftover + (Decimal(0) if has_overdue else remaining_headroom)
+        consumed_unpaid = debt
+    else:
+        credit_limit = Decimal(0)
+        remaining_headroom = Decimal(0)
+        available = Decimal(0) if has_overdue else leftover
+        consumed_unpaid = Decimal(0)
+
+    return QuotasResponseSchema(
+        asset=asset,
+        variant=variant,
+        billing_mode=billing_mode,
+        leftover=leftover,
+        credit_limit=credit_limit,
+        outstanding_debt=debt,
+        consumed_unpaid=consumed_unpaid,
+        remaining_headroom=remaining_headroom,
+        available=max(Decimal(0), available),
+        quota=max(Decimal(0), available),
+        overdue=has_overdue,
+        _quota=leftover,
+    )

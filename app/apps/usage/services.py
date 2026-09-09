@@ -1,0 +1,311 @@
+from datetime import datetime, timedelta
+from decimal import Decimal
+
+from fastapi_mongo_base.core.exceptions import BaseHTTPException
+
+from apps.config.models import Configuration
+from apps.enrollment.billing_scope import resolve_billing_scope
+from apps.enrollment.billing_snapshot import build_billing_snapshot
+from apps.enrollment.models import Enrollment
+from apps.enrollment.schemas import AcquisitionType, Bundle, FreemiumQuota
+from apps.enrollment.services import borrow_enrollment, get_active_enrollments
+
+from .models import Usage
+from .schemas import UsageConsumption
+
+
+async def get_or_create_freemium_enrollment(
+    tenant_id: str, user_id: str, freemium_quotas: FreemiumQuota
+) -> Enrollment:
+    now = datetime.now()
+    # Check if the user has an active freemium enrolment
+    freemium_enrollment = await Enrollment.find_one({
+        "tenant_id": tenant_id,
+        "user_id": user_id,
+        "acquisition_type": "freemium",
+        "status": "active",
+        "starte_at": {"$lte": now},
+        "expire_at": {"$gt": now},  # Still active for the current period
+    })
+
+    if freemium_enrollment:
+        return freemium_enrollment
+
+    freemium_enrollment = Enrollment(
+        user_id=user_id,
+        tenant_id=tenant_id,
+        acquisition_type=AcquisitionType.freemium,
+        status="active",
+        start_at=now,
+        expire_at=now + timedelta(days=freemium_quotas.period_days),
+        bundles=freemium_quotas.bundles,
+        variant=freemium_quotas.variant,
+    )
+    await freemium_enrollment.save()
+    return freemium_enrollment
+
+
+async def get_freemium_quota(tenant_id: str) -> object:  # ruff: ignore[unused-async]
+    return None
+    FreemiumQuota(bundles=[Bundle(asset="token", quota=20)], days=1, variant=None)
+
+
+async def use_freemium_quota(
+    tenant_id: str,
+    user_id: str,
+    asset: str,
+    amount: Decimal,
+    variant: str | None = None,
+) -> None:
+    freemium_quota = await get_freemium_quota(tenant_id)
+    if freemium_quota is None:
+        return
+
+    # Step 1: Get or create freemium enrolment
+    freemium_enrollment: Enrollment = await get_or_create_freemium_enrollment(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        asset=asset,
+        freemium_quota=freemium_quota,
+        variant=variant,
+    )
+
+    # Consume from freemium quota first
+    if freemium_enrollment:
+        return await use_enrollment_quota(
+            enrollment=freemium_enrollment, asset=asset, amount=amount
+        )
+
+    return
+
+
+async def use_enrollment_quota(
+    enrollment: Enrollment, asset: str, amount: Decimal
+) -> tuple[Enrollment, Decimal, list[Bundle]]:
+    """
+    Use a specified quota from the enrollment's leftover bundles for a given asset.
+
+    :param enrollment: The enrollment object containing the bundles.
+    :param asset: The asset for which quota is being consumed.
+    :param amount: The amount of quota to consume.
+    :return: A tuple with the updated enrollment, the amount used,
+    and the updated leftover bundles.
+    """
+    # Retrieve the leftover bundles associated with the enrollment
+    leftover_bundles = await enrollment.get_leftover_bundles()
+
+    # Find the first bundle matching the specified asset
+    matching_bundle_index = None
+    for i, bundle in enumerate(leftover_bundles):
+        if bundle.asset == asset:
+            matching_bundle_index = i
+            break
+    else:
+        # No matching bundle found, return without modifying anything
+        return
+
+    matching_bundle = leftover_bundles[matching_bundle_index]
+
+    # If the bundle's quota is larger than the amount to use,
+    # deduct the amount and return
+    if matching_bundle.quota >= amount:
+        matching_bundle.quota -= amount
+        return enrollment, amount, leftover_bundles
+
+    # If the bundle's quota is less than or equal to the amount,
+    # use the full bundle and remove it
+    leftover_bundles.pop(matching_bundle_index)
+    return enrollment, matching_bundle.quota, leftover_bundles
+
+
+async def select_enrollment(
+    tenant_id: str,
+    user_id: str,
+    asset: str,
+    amount: Decimal = Decimal(1),
+    variant: str | None = None,
+    enrollment_id: str | None = None,
+    workspace_id: str | None = None,
+) -> tuple[list[tuple[Enrollment, Decimal]], Decimal]:
+    residual = amount
+    selected_enrollments = []
+
+    # freemium = await use_freemium_quota(
+    #     tenant_id=tenant_id,
+    #     user_id=user_id,
+    #     asset=asset,
+    #     amount=amount,
+    #     variant=variant,
+    # )
+    # if freemium:
+    #     freemium_enrollment, freemium_quota, leftover_bundles = freemium
+    #     selected_enrollments.append(
+    #         (freemium_enrollment, freemium_quota, leftover_bundles)
+    #     )
+    #     residual -= freemium_quota
+
+    active_enrollments = await get_active_enrollments(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        workspace_id=workspace_id,
+        asset=asset,
+        variant=variant,
+        enrollment_id=enrollment_id,
+    )
+
+    import logging
+
+    logging.info("%s\n%s", datetime.now(), Enrollment.summaries(active_enrollments))
+
+    for enrollment in active_enrollments:
+        using = await use_enrollment_quota(
+            enrollment=enrollment, asset=asset, amount=residual
+        )
+        if not using:
+            continue
+
+        enrollment, using_quota, leftover_bundles = using
+        residual -= using_quota
+        selected_enrollments.append((enrollment, using_quota, leftover_bundles))
+        if residual == 0:
+            break
+
+    return selected_enrollments, residual
+
+
+async def create_usage(
+    tenant_id: str,
+    user_id: str,
+    asset: str,
+    amount: Decimal = Decimal(1),
+    variant: str | None = None,
+    enrollment_id: str | None = None,
+    meta_data: dict | None = None,
+    borrow: bool = False,
+    workspace_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> Usage:
+    if amount <= 0:
+        raise BaseHTTPException(
+            status_code=422,
+            error_code="invalid_usage_amount",
+            message="Usage amount must be greater than zero",
+        )
+    # Toolkit historically sent variant=""; treat blank as unrestricted pool.
+    variant = variant or None
+
+    if idempotency_key:
+        existing = await Usage.find_one({
+            "tenant_id": tenant_id,
+            "idempotency_key": idempotency_key,
+            "is_deleted": False,
+        })
+        if existing:
+            return existing
+
+    postpaid = await Configuration.is_postpaid(tenant_id)
+    snapshot = None
+    if postpaid:
+        scoped_user_id, scoped_workspace_id = resolve_billing_scope(
+            authenticated_user_id=user_id,
+            user_id=user_id,
+            workspace_id=workspace_id,
+        )
+        snapshot = await build_billing_snapshot(
+            tenant_id=tenant_id,
+            asset=asset,
+            user_id=scoped_user_id,
+            workspace_id=scoped_workspace_id,
+            variant=variant,
+        )
+        if snapshot.overdue:
+            raise BaseHTTPException(
+                status_code=402,
+                error_code="overdue_debt",
+                message="Outstanding borrowed debt is overdue; settle before new usage",
+            )
+
+    enrollment_quotas, residual = await select_enrollment(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        asset=asset,
+        amount=amount,
+        variant=variant,
+        enrollment_id=enrollment_id,
+        workspace_id=workspace_id,
+    )
+
+    # Personal gifted/purchased packs (no workspace_id) remain usable when
+    # the task runs under a team workspace but the pool is empty.
+    if workspace_id and residual > 0:
+        personal_quotas, personal_residual = await select_enrollment(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            asset=asset,
+            amount=residual,
+            variant=variant,
+            enrollment_id=None,
+            workspace_id=None,
+        )
+        enrollment_quotas.extend(personal_quotas)
+        residual = personal_residual
+
+    if residual > 0 and (not borrow or not postpaid):
+        raise BaseHTTPException(
+            status_code=402,
+            error_code="insufficient_enrollment",
+            message=(
+                "Not enough available resources in active enrollments for the usage"
+            ),
+        )
+    elif borrow and residual > 0:
+        assert snapshot is not None  # postpaid path always built snapshot above
+        if residual > snapshot.remaining_headroom:
+            raise BaseHTTPException(
+                status_code=402,
+                error_code="insufficient_credit",
+                message=(
+                    f"Credit headroom {snapshot.remaining_headroom} is less than "
+                    f"required borrow {residual}"
+                ),
+            )
+        borrowed_enrollment = await borrow_enrollment(
+            tenant_id, user_id, asset, residual, variant, workspace_id=workspace_id
+        )
+        enrollment_quotas.append((borrowed_enrollment, residual, []))
+
+    consumptions: list[UsageConsumption] = []
+    consumed_total = Decimal(0)
+    for enrollment, quota, leftover_bundles in enrollment_quotas:
+        if quota <= 0:
+            continue
+        consumption = UsageConsumption(
+            enrollment_id=enrollment.uid,
+            amount=quota,
+            leftover_bundles=leftover_bundles,
+        )
+        consumptions.append(consumption)
+        consumed_total += quota
+
+    if consumed_total != amount:
+        raise BaseHTTPException(
+            status_code=500,
+            error_code="usage_allocation_mismatch",
+            message=(
+                f"Internal allocation mismatch: allocated {consumed_total} "
+                f"for requested {amount}"
+            ),
+        )
+
+    item = Usage(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        workspace_id=workspace_id,
+        asset=asset,
+        amount=amount,
+        variant=variant,
+        meta_data=meta_data,
+        idempotency_key=idempotency_key,
+        consumptions=consumptions,
+    )
+    return item
