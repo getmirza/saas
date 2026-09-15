@@ -1,18 +1,93 @@
-from fastapi import APIRouter
+import logging
+import os
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+
+from fastapi import APIRouter, FastAPI
 from fastapi_mongo_base.core import app_factory
 
-from apps.billing import PaymentRecord  # noqa: F401 — register document model
+from apps.billing import Invoice, PaymentRecord  # noqa: F401 — register document models
+from apps.billing.invoice_routes import router as invoice_router
+from apps.billing.scheduler import (
+    create_invoice_scheduler,
+    invoice_scheduler_enabled,
+)
 from apps.enrollment.routes import router as enrollment_router
 from apps.usage.routes import router as usage_router
 
 from . import config
 
+logger = logging.getLogger(__name__)
+
+
+def _init_sentry() -> None:
+    """Init Sentry before the app is created.
+
+    saas is pinned to fastapi-mongo-base 1.3.6, which has no built-in
+    monitoring.sentry helper — wire the SDK directly from env.
+    """
+    dsn = os.getenv("SENTRY_DSN")
+    if not dsn:
+        return
+    try:
+        import sentry_sdk
+        from sentry_sdk.integrations.fastapi import FastApiIntegration
+        from sentry_sdk.integrations.starlette import StarletteIntegration
+    except ImportError:
+        logger.warning("SENTRY_DSN set but sentry-sdk is not installed")
+        return
+
+    debug = os.getenv("DEBUG", "").strip().lower() in {"1", "true", "yes"}
+    sentry_sdk.init(
+        dsn=dsn,
+        environment=os.getenv("SENTRY_ENVIRONMENT") or "production",
+        release=os.getenv("SENTRY_RELEASE") or None,
+        debug=debug,
+        integrations=[
+            StarletteIntegration(transaction_style="endpoint"),
+            FastApiIntegration(transaction_style="endpoint"),
+        ],
+    )
+    logger.info(
+        "Sentry initialized (environment=%s, release=%s)",
+        os.getenv("SENTRY_ENVIRONMENT") or "production",
+        os.getenv("SENTRY_RELEASE") or "unset",
+    )
+
+
+_init_sentry()
+
+settings = config.Settings()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
+    async with app_factory.lifespan(app=app, settings=settings):
+        scheduler = None
+        if invoice_scheduler_enabled():
+            scheduler = create_invoice_scheduler()
+            scheduler.start()
+        try:
+            yield
+        finally:
+            if scheduler is not None:
+                scheduler.shutdown(wait=False)
+
+
 app = app_factory.create_app(
-    settings=config.Settings()  # ,  lifespan_func=lifespan,
+    settings=settings,
+    lifespan_func=lifespan,
 )
+
+
+@app.get("/health", include_in_schema=False)
+async def health() -> dict[str, str]:
+    return {"status": "up"}
+
+
 server_router = APIRouter()
 
-for router in [enrollment_router, usage_router]:
+for router in [enrollment_router, usage_router, invoice_router]:
     server_router.include_router(router)
 
 app.include_router(server_router, prefix=config.Settings.base_path)

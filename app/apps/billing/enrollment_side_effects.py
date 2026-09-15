@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+from apps.billing.invoice_services import mark_invoice_paid
 from apps.billing.payment_history import record_payment
 from apps.billing.settlement import settle_borrowed_debt
 from apps.config.models import Configuration
@@ -118,6 +119,12 @@ async def apply_purchase_side_effects(
             enrollment_id=enrollment.uid,
             invoice_id=enrollment.invoice_id,
         )
+        if enrollment.invoice_id:
+            await mark_invoice_paid(
+                invoice_id=enrollment.invoice_id,
+                enrollment_id=enrollment.uid,
+                purchase_id=enrollment.purchase_id,
+            )
     else:
         await record_payment(
             tenant_id=tenant_id,
@@ -129,6 +136,12 @@ async def apply_purchase_side_effects(
             enrollment_id=enrollment.uid,
             invoice_id=enrollment.invoice_id,
         )
+        if enrollment.invoice_id:
+            await mark_invoice_paid(
+                invoice_id=enrollment.invoice_id,
+                enrollment_id=enrollment.uid,
+                purchase_id=getattr(enrollment, "purchase_id", None),
+            )
 
 
 async def apply_enrollment_side_effects(

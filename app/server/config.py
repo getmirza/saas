@@ -17,9 +17,9 @@ class Settings(config.Settings):
     base_path: str = "/api/saas/v1"
 
     redis_uri: str = os.getenv("REDIS_URI", default="redis://redis:6379")
-    usso_base_url: str = os.getenv("USSO_BASE_URL", default="https://usso.uln.me")
+    usso_base_url: str = os.getenv("USSO_BASE_URL", default="https://sso.getmirza.ir")
     accounting_service_url: str = os.getenv(
-        "ACCOUNTING_SERVICE_URL", default="https://wallets.uln.me"
+        "ACCOUNTING_SERVICE_URL", default="https://getmirza.ir/api/accounting/v1"
     )
 
     @classmethod

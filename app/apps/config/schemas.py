@@ -13,8 +13,10 @@ class Config(TenantScopedEntitySchema):
     billing_mode: Literal["prepaid", "postpaid"] = "postpaid"
     default_credit_limit: Decimal = Decimal("100")
     default_borrow_period: int = 30
+    coin_unit_price_irr: Decimal = Decimal("1000")
+    invoice_due_days: int = 10
 
-    @field_validator("default_credit_limit", mode="before")
+    @field_validator("default_credit_limit", "coin_unit_price_irr", mode="before")
     @classmethod
-    def validate_default_credit_limit(cls, value: Decimal) -> Decimal:
+    def validate_decimal_values(cls, value: Decimal) -> Decimal:
         return decimal_amount(value)

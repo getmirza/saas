@@ -56,6 +56,7 @@ class EnrollmentCreateSchema(BaseModel):
 
     price: Decimal = Decimal(0)
     invoice_id: str | None = None
+    purchase_id: str | None = None
     start_at: datetime = Field(default_factory=datetime.now)
     expire_at: datetime | None = None
     duration: int | None = Field(None, description="Duration in days")
@@ -147,6 +148,7 @@ class EnrollmentDetailSchema(EnrollmentSchema):
 class EnrollmentUpdateSchema(BaseModel):
     price: Decimal = Decimal(0)
     invoice_id: str | None = None
+    purchase_id: str | None = None
     # start_at: datetime = Field(default_factory=datetime.now)
     # expire_at: datetime | None = None
     status: Literal["active", "inactive"] = "active"

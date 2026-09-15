@@ -13,6 +13,33 @@ from apps.enrollment.services import borrow_enrollment, get_active_enrollments
 from .models import Usage
 from .schemas import UsageConsumption
 
+TRANSCRIBE_TRIAL_QUOTA = Decimal("12")
+
+
+async def get_or_create_transcribe_trial(
+    tenant_id: str,
+    user_id: str,
+) -> Enrollment:
+    trial = await Enrollment.find_one({
+        "tenant_id": tenant_id,
+        "user_id": user_id,
+        "acquisition_type": AcquisitionType.trial,
+    })
+    if trial:
+        return trial
+
+    trial = Enrollment(
+        user_id=user_id,
+        tenant_id=tenant_id,
+        acquisition_type=AcquisitionType.trial,
+        status="active",
+        expire_at=None,
+        bundles=[Bundle(asset="coin", quota=TRANSCRIBE_TRIAL_QUOTA)],
+        meta_data={"service": "transcribe", "trial_minutes": 10},
+    )
+    await trial.save()
+    return trial
+
 
 async def get_or_create_freemium_enrollment(
     tenant_id: str, user_id: str, freemium_quotas: FreemiumQuota
@@ -126,6 +153,7 @@ async def select_enrollment(
     variant: str | None = None,
     enrollment_id: str | None = None,
     workspace_id: str | None = None,
+    allow_trial: bool = False,
 ) -> tuple[list[tuple[Enrollment, Decimal]], Decimal]:
     residual = amount
     selected_enrollments = []
@@ -152,6 +180,18 @@ async def select_enrollment(
         variant=variant,
         enrollment_id=enrollment_id,
     )
+
+    if allow_trial:
+        active_enrollments.sort(
+            key=lambda enrollment: enrollment.acquisition_type
+            != AcquisitionType.trial
+        )
+    else:
+        active_enrollments = [
+            enrollment
+            for enrollment in active_enrollments
+            if enrollment.acquisition_type != AcquisitionType.trial
+        ]
 
     import logging
 
@@ -225,6 +265,12 @@ async def create_usage(
                 message="Outstanding borrowed debt is overdue; settle before new usage",
             )
 
+    allow_trial = (
+        asset == "coin" and (meta_data or {}).get("service") == "transcribe"
+    )
+    if allow_trial:
+        await get_or_create_transcribe_trial(tenant_id, user_id)
+
     enrollment_quotas, residual = await select_enrollment(
         tenant_id=tenant_id,
         user_id=user_id,
@@ -233,6 +279,7 @@ async def create_usage(
         variant=variant,
         enrollment_id=enrollment_id,
         workspace_id=workspace_id,
+        allow_trial=allow_trial,
     )
 
     # Personal gifted/purchased packs (no workspace_id) remain usable when
@@ -246,6 +293,7 @@ async def create_usage(
             variant=variant,
             enrollment_id=None,
             workspace_id=None,
+            allow_trial=allow_trial,
         )
         enrollment_quotas.extend(personal_quotas)
         residual = personal_residual
