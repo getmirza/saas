@@ -23,7 +23,7 @@ class Enrollment(EnrollmentSchema, TenantUserEntity):
     ) -> FindMany:
         if is_valid and not uid:
             return cls.find(
-                *cls.get_active_enrollments_base_query(
+                cls.get_active_enrollments_base_query(
                     tenant_id=tenant_id,
                     user_id=user_id,
                     asset=asset,
@@ -66,7 +66,7 @@ class Enrollment(EnrollmentSchema, TenantUserEntity):
         enrollment_id: str | None = None,
         is_deleted: bool = False,
         **kwargs: object,
-    ) -> list[dict]:
+    ) -> dict:
         now = datetime.now()
 
         base_query = {
