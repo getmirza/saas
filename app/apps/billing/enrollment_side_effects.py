@@ -60,6 +60,7 @@ async def apply_gift_side_effects(
         **(enrollment.meta_data or {}),
         "settled_debt": str(settled),
         "settlement_capacity": str(capacity),
+        "settlement_asset": asset,
         "gift_settlement": True,
     }
     enrollment.meta_data = meta
@@ -104,6 +105,7 @@ async def apply_purchase_side_effects(
             "settlement_only": True,
             "settled_debt": str(settled),
             "settlement_capacity": str(settle_capacity),
+            "settlement_asset": asset,
         }
         enrollment.bundles = [Bundle(asset=asset, quota=Decimal(0))]
         enrollment.status = "inactive"

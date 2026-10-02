@@ -1,11 +1,11 @@
-"""Per asset/variant credit ceiling from weighted payment history."""
+"""Per asset/variant credit ceiling from received package history."""
 
 from __future__ import annotations
 
 from datetime import datetime
 from decimal import Decimal
 
-from apps.billing.payment_history import monthly_payment_totals
+from apps.billing.payment_history import monthly_received_quota_totals
 from apps.config.models import Configuration
 
 
@@ -29,6 +29,20 @@ def default_credit_limit_for(
     return Configuration.default_credit_limit_value()
 
 
+def compute_credit_limit_from_received(
+    *,
+    recent_months: tuple[Decimal, Decimal, Decimal],
+    default_quota: Decimal,
+    history_months: int,
+) -> Decimal:
+    """Use up to three closed periods, warming up from the user's available history."""
+    periods = max(0, min(3, history_months))
+    if periods == 0:
+        return default_quota
+    average_received = sum(recent_months[:periods], Decimal(0)) / Decimal(periods)
+    return max(default_quota, average_received * Decimal("1.5"))
+
+
 def compute_credit_limit_from_payments(
     *,
     last_month: Decimal,
@@ -36,18 +50,12 @@ def compute_credit_limit_from_payments(
     previous_previous_month: Decimal,
     default_quota: Decimal,
 ) -> Decimal:
-    """
-    Weighted average of the last three calendar months × 1.5, floored at default.
-
-    Weights (most recent first): 3, 2, 1 — divided by 6 for the average.
-    """
-    weighted_sum = (
-        Decimal(3) * last_month
-        + Decimal(2) * previous_month
-        + Decimal(1) * previous_previous_month
+    """Compatibility wrapper; values are package units, never payment currency."""
+    return compute_credit_limit_from_received(
+        recent_months=(last_month, previous_month, previous_previous_month),
+        default_quota=default_quota,
+        history_months=3,
     )
-    weighted_avg = weighted_sum / Decimal(6)
-    return max(weighted_avg * Decimal("1.5"), default_quota)
 
 
 async def resolve_credit_limit(
@@ -60,7 +68,12 @@ async def resolve_credit_limit(
 ) -> Decimal:
     config = await Configuration.get_config(tenant_id)
     default_quota = default_credit_limit_for(config, asset=asset, variant=variant)
-    last_m, prev_m, prev2_m = await monthly_payment_totals(
+    (
+        last_month,
+        previous_month,
+        previous_previous_month,
+        history_months,
+    ) = await monthly_received_quota_totals(
         tenant_id=tenant_id,
         asset=asset,
         variant=variant,
@@ -68,9 +81,8 @@ async def resolve_credit_limit(
         workspace_id=workspace_id,
         reference=datetime.now(),
     )
-    return compute_credit_limit_from_payments(
-        last_month=last_m,
-        previous_month=prev_m,
-        previous_previous_month=prev2_m,
+    return compute_credit_limit_from_received(
+        recent_months=(last_month, previous_month, previous_previous_month),
         default_quota=default_quota,
+        history_months=history_months,
     )
