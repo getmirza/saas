@@ -1,6 +1,6 @@
 [project]
 name = "saas"
-version = "0.1.13"
+version = "0.1.14"
 description = "SaaS application for managing user bundles and enrollments, providing subscription management and user onboarding capabilities"
 readme = "README.md"
 requires-python = ">=3.13"

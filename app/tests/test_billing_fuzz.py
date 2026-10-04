@@ -35,8 +35,8 @@ def test_credit_limit_formula_invariants(seed: int) -> None:
         default_quota=default,
     )
     assert limit >= default
-    weighted = (3 * last + 2 * prev + prev2) / Decimal(6)
-    assert limit == max(weighted * Decimal("1.5"), default)
+    average = (last + prev + prev2) / Decimal(3)
+    assert limit == max(average * Decimal("1.5"), default)
 
 
 @pytest.mark.parametrize(
