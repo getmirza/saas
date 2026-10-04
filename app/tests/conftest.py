@@ -8,7 +8,9 @@ import pytest
 import pytest_asyncio
 from beanie import init_beanie
 from fastapi_mongo_base import models as base_mongo_models
+from fastapi_mongo_base.utils import usso_routes
 from fastapi_mongo_base.utils.basic import get_all_subclasses
+from usso import UserData
 
 from apps.enrollment.models import Enrollment
 from server.config import Settings
@@ -121,13 +123,30 @@ async def client() -> AsyncGenerator[httpx.AsyncClient]:
 @pytest_asyncio.fixture(scope="session")
 async def authenticated_client(
     client: httpx.AsyncClient,
+    constants: StaticData,
 ) -> AsyncGenerator[httpx.AsyncClient]:
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=fastapi_app),
-        base_url=client.base_url,
-        headers={"x-api-key": os.getenv("API_KEY")},
-    ) as ac:
-        yield ac
+    """Client acting as a tenant business user; USSO is replaced in-process."""
+    business = UserData(
+        sub=constants.user_id_1_1,
+        tenant_id=constants.tenant_id_1,
+        scopes=["*:*"],
+    )
+
+    async def get_user(
+        self: usso_routes.AbstractUSSORouterBase,
+        request: object,
+        **kwargs: object,
+    ) -> UserData:
+        return business
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(usso_routes.AbstractUSSORouterBase, "get_user", get_user)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=fastapi_app),
+            base_url=client.base_url,
+            headers={"x-api-key": "test-api-key"},
+        ) as ac:
+            yield ac
 
 
 @pytest.fixture(scope="session")

@@ -1,12 +1,14 @@
 """Credit limit formula and payment recording tests."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 import pytest
 
-from apps.billing.credit_limit import compute_credit_limit_from_payments
-from apps.billing.payment_history import record_payment
+from apps.billing.credit_limit import (
+    compute_credit_limit_from_payments,
+    compute_credit_limit_from_received,
+)
 from apps.billing.purchase_handler import apply_purchase_side_effects
 from apps.billing.settlement import settle_borrowed_debt
 from apps.config.models import Configuration
@@ -18,8 +20,23 @@ from tests.constants import StaticData
 from tests.conftest import uid
 
 
-def test_credit_limit_weighted_formula() -> None:
-    # (3*30 + 2*20 + 1*10) / 6 * 1.5 = (140/6)*1.5 = 35
+def test_credit_limit_warms_up_from_available_history() -> None:
+    # One closed month of history: average over that month only, x1.5.
+    assert compute_credit_limit_from_received(
+        recent_months=(Decimal(200), Decimal(0), Decimal(0)),
+        default_quota=Decimal(10),
+        history_months=1,
+    ) == Decimal(300)
+    # No history yet: the tenant default applies.
+    assert compute_credit_limit_from_received(
+        recent_months=(Decimal(0), Decimal(0), Decimal(0)),
+        default_quota=Decimal(10),
+        history_months=0,
+    ) == Decimal(10)
+
+
+def test_credit_limit_simple_average_formula() -> None:
+    # (30 + 20 + 10) / 3 * 1.5 = 30, below the default floor of 100.
     limit = compute_credit_limit_from_payments(
         last_month=Decimal(30),
         previous_month=Decimal(20),
@@ -125,9 +142,10 @@ async def test_prepaid_consumed_unpaid_is_zero(constants: StaticData) -> None:
 
 
 @pytest.mark.asyncio
-async def test_payment_record_increases_credit_limit(
+async def test_received_package_in_closed_month_raises_credit_limit(
     constants: StaticData,
 ) -> None:
+    """Credit limit follows quota received in closed months, not cash paid."""
     user_id = uid(81)
     config = Configuration(
         tenant_id=constants.tenant_id_1,
@@ -139,27 +157,27 @@ async def test_payment_record_increases_credit_limit(
         await existing.delete()
     await config.save()
 
-    now = datetime.now()
-    await record_payment(
+    first_of_month = datetime.now().replace(
+        day=1, hour=0, minute=0, second=0, microsecond=0
+    )
+    received = Enrollment(
         tenant_id=constants.tenant_id_1,
         user_id=user_id,
-        asset="coin",
-        amount=Decimal("200"),
-        paid_at=now,
+        status="active",
+        acquisition_type=AcquisitionType.purchased,
+        price=Decimal("200"),
+        bundles=[Bundle(asset="coin", quota=Decimal("200"))],
+        created_at=first_of_month - timedelta(days=5),
     )
+    await received.save()
     try:
         snapshot = await build_billing_snapshot(
             tenant_id=constants.tenant_id_1,
             asset="coin",
             user_id=user_id,
         )
-        assert snapshot.credit_limit == Decimal("150")
+        # One closed month of history: 200 / 1 * 1.5
+        assert snapshot.credit_limit == Decimal("300")
     finally:
         await config.delete()
-        from apps.billing.models import PaymentRecord
-
-        for row in await PaymentRecord.find({
-            "tenant_id": constants.tenant_id_1,
-            "user_id": user_id,
-        }).to_list():
-            await row.delete()
+        await received.delete()

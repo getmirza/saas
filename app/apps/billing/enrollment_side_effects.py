@@ -100,15 +100,21 @@ async def apply_purchase_side_effects(
             variant=enrollment.variant,
             amount=settle_capacity,
         )
-        enrollment.meta_data = {
+        remaining = settle_capacity - settled
+        meta = {
             **(enrollment.meta_data or {}),
-            "settlement_only": True,
             "settled_debt": str(settled),
             "settlement_capacity": str(settle_capacity),
             "settlement_asset": asset,
         }
-        enrollment.bundles = [Bundle(asset=asset, quota=Decimal(0))]
-        enrollment.status = "inactive"
+        if remaining > 0:
+            # Debt is paid first; what is left stays as a spendable balance.
+            enrollment.bundles = [Bundle(asset=asset, quota=remaining)]
+            enrollment.meta_data = meta
+        else:
+            enrollment.bundles = [Bundle(asset=asset, quota=Decimal(0))]
+            enrollment.status = "inactive"
+            enrollment.meta_data = {**meta, "settlement_only": True}
         await enrollment.save()
         await record_payment(
             tenant_id=tenant_id,
