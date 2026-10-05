@@ -15,6 +15,14 @@ class Usage(UsageSchema, TenantUserEntity):
                 unique=True,
                 partialFilterExpression={"idempotency_key": {"$type": "string"}},
             ),
+            IndexModel(
+                [
+                    ("tenant_id", ASCENDING),
+                    ("actor_type", ASCENDING),
+                    ("actor_id", ASCENDING),
+                    ("created_at", DESCENDING),
+                ]
+            ),
         ]
 
     @classmethod

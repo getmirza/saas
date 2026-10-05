@@ -224,6 +224,8 @@ async def create_usage(
     borrow: bool = False,
     workspace_id: str | None = None,
     idempotency_key: str | None = None,
+    actor_type: str | None = None,
+    actor_id: str | None = None,
 ) -> Usage:
     if amount <= 0:
         raise BaseHTTPException(
@@ -354,6 +356,8 @@ async def create_usage(
         variant=variant,
         meta_data=meta_data,
         idempotency_key=idempotency_key,
+        actor_type=actor_type,
+        actor_id=actor_id,
         consumptions=consumptions,
     )
     return item

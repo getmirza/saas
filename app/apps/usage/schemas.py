@@ -54,6 +54,11 @@ class UsageSchema(TenantUserEntitySchema):
     variant: str | None = None
     workspace_id: str | None = None
     idempotency_key: str | None = None
+    # Who sent this usage: "user", "api_key" or "agent", and that caller's own
+    # id (the key's or agent's id, not the user it acts for). Empty on usages
+    # recorded before this was tracked.
+    actor_type: str | None = None
+    actor_id: str | None = None
 
     # @classmethod
     # def search_field_set(cls) -> list[str]:
