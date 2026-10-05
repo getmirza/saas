@@ -8,6 +8,7 @@ from fastapi_mongo_base.utils import usso_routes
 from apps.config.models import Configuration
 from apps.enrollment.models import Enrollment
 
+from .actor import usage_actor
 from .models import Usage
 from .schemas import UsageConsumption, UsageCreateSchema, UsageSchema
 from .services import create_usage
@@ -60,6 +61,8 @@ class UsageRouter(usso_routes.AbstractTenantUSSORouter):
         variant: str | None = None,
         created_at_from: datetime | None = None,
         created_at_to: datetime | None = None,
+        actor_type: str | None = None,
+        actor_id: str | None = None,
     ) -> PaginatedResponse[UsageSchema]:
         """
         List usages with pagination.
@@ -82,6 +85,8 @@ class UsageRouter(usso_routes.AbstractTenantUSSORouter):
             variant=variant,
             created_at_from=created_at_from,
             created_at_to=created_at_to,
+            actor_type=actor_type,
+            actor_id=actor_id,
         )
         user = await self.get_user(request)
         user_id = user_id or user.uid
@@ -151,6 +156,7 @@ class UsageRouter(usso_routes.AbstractTenantUSSORouter):
         """
         # only business can create usage
         user = await self.get_user(request)
+        actor_type, actor_id = usage_actor(user)
         user_id = data.user_id or user.uid
         workspace_id = data.workspace_id or getattr(user, "workspace_id", None)
         postpaid = await Configuration.is_postpaid(user.tenant_id)
@@ -167,6 +173,8 @@ class UsageRouter(usso_routes.AbstractTenantUSSORouter):
             borrow=borrow or postpaid,
             workspace_id=workspace_id,
             idempotency_key=data.idempotency_key,
+            actor_type=actor_type,
+            actor_id=actor_id,
         )
         await item.save()
         return item
@@ -184,6 +192,7 @@ class UsageRouter(usso_routes.AbstractTenantUSSORouter):
             The canceled usage.
         """
         user = await self.get_user(request)
+        cancelled_by = usage_actor(user)
 
         item: Usage = await self.model.get_item(
             uid, user_id=None, tenant_id=user.tenant_id
@@ -223,6 +232,10 @@ class UsageRouter(usso_routes.AbstractTenantUSSORouter):
             amount=item.amount,
             variant=item.variant,
             meta_data=item.meta_data,
+            # The cancellation is recorded under whoever cancelled, not under
+            # whoever sent the original usage.
+            actor_type=cancelled_by[0],
+            actor_id=cancelled_by[1],
             consumptions=cancel_consumptions,
         )
         await cancel_item.save()
