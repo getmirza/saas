@@ -197,10 +197,6 @@ async def select_enrollment(
             if enrollment.acquisition_type != AcquisitionType.trial
         ]
 
-    import logging
-
-    logging.info("%s\n%s", datetime.now(), Enrollment.summaries(active_enrollments))
-
     leftovers = await Enrollment.get_leftover_bundles_map(active_enrollments)
     for enrollment in active_enrollments:
         using = await use_enrollment_quota(

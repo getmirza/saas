@@ -58,10 +58,6 @@ async def get_active_enrollments(
         # },
     ]
 
-    import logging
-
-    logging.info(pipeline)
-
     # pipeline_result: list[dict] = await Enrollment.aggregate(pipeline).to_list()
     active_enrollments = [
         Enrollment(**record) async for record in Enrollment.aggregate(pipeline)

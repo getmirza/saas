@@ -82,9 +82,9 @@ async def _debt_scopes(tenant_id: str | None) -> list[_DebtScope]:
 
 
 async def _align_due_dates(scope: _DebtScope, due_date: datetime) -> None:
-    for enrollment in await Enrollment.find(_scope_query(scope)).to_list():
-        enrollment.due_date = due_date
-        await enrollment.save()
+    await Enrollment.find(_scope_query(scope)).update_many(
+        {"$set": {"due_date": due_date}}
+    )
 
 
 async def issue_monthly_invoices(

@@ -206,12 +206,16 @@ class UsageRouter(usso_routes.AbstractTenantUSSORouter):
             )
 
         cancel_consumptions = []
+        enrollment_ids = [c.enrollment_id for c in item.consumptions]
+        enrollments = await Enrollment.find(
+            {"uid": {"$in": enrollment_ids}, "is_deleted": False}
+        ).to_list()
+        enrollments_by_id = {e.uid: e for e in enrollments}
+
         for consumption in item.consumptions:
-            enrollment: Enrollment = await Enrollment.get_item(
-                consumption.enrollment_id,
-                user_id=None,
-                tenant_id=user.tenant_id,
-            )
+            enrollment = enrollments_by_id.get(consumption.enrollment_id)
+            if not enrollment:
+                continue
             leftover_bundles = await enrollment.get_leftover_bundles()
             for bundle in leftover_bundles:
                 if bundle.asset == item.asset:
