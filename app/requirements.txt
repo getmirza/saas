@@ -11,6 +11,7 @@ ipython
 
 aiofiles
 aiocache
+redis
 
 beanie
 fastapi-mongo-base

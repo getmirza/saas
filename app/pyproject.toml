@@ -18,10 +18,12 @@ dependencies = [
     "ufaas>=0.3.8",
     "usso>=0.28.40",
     "uvicorn>=0.37.0",
+    "redis>=8.1.0",
 ]
 
 [dependency-groups]
 dev = [
+    "fakeredis[lua]>=2.39.0",
     # "beanie<2",
     "ipython>=9.4.0",
     "mongomock-motor>=0.0.36",

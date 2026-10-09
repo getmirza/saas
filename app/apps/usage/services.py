@@ -107,7 +107,10 @@ async def use_freemium_quota(
 
 
 async def use_enrollment_quota(
-    enrollment: Enrollment, asset: str, amount: Decimal
+    enrollment: Enrollment,
+    asset: str,
+    amount: Decimal,
+    leftover_bundles: list[Bundle] | None = None,
 ) -> tuple[Enrollment, Decimal, list[Bundle]]:
     """
     Use a specified quota from the enrollment's leftover bundles for a given asset.
@@ -119,7 +122,8 @@ async def use_enrollment_quota(
     and the updated leftover bundles.
     """
     # Retrieve the leftover bundles associated with the enrollment
-    leftover_bundles = await enrollment.get_leftover_bundles()
+    if leftover_bundles is None:
+        leftover_bundles = await enrollment.get_leftover_bundles()
 
     # Find the first bundle matching the specified asset
     matching_bundle_index = None
@@ -197,9 +201,13 @@ async def select_enrollment(
 
     logging.info("%s\n%s", datetime.now(), Enrollment.summaries(active_enrollments))
 
+    leftovers = await Enrollment.get_leftover_bundles_map(active_enrollments)
     for enrollment in active_enrollments:
         using = await use_enrollment_quota(
-            enrollment=enrollment, asset=asset, amount=residual
+            enrollment=enrollment,
+            asset=asset,
+            amount=residual,
+            leftover_bundles=leftovers[enrollment.uid],
         )
         if not using:
             continue

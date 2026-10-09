@@ -1,7 +1,12 @@
+from datetime import datetime
 from typing import ClassVar, Self
 
+from beanie import Insert, Save, after_event
 from fastapi_mongo_base.models import TenantUserEntity
 from pymongo import ASCENDING, DESCENDING, IndexModel
+
+from apps.enrollment import leftover_cache
+from apps.enrollment.schemas import Bundle
 
 from .schemas import UsageSchema
 
@@ -14,6 +19,10 @@ class Usage(UsageSchema, TenantUserEntity):
                 [("tenant_id", ASCENDING), ("idempotency_key", ASCENDING)],
                 unique=True,
                 partialFilterExpression={"idempotency_key": {"$type": "string"}},
+            ),
+            # Serves the latest-usage-per-enrollment lookup.
+            IndexModel(
+                [("consumptions.enrollment_id", ASCENDING), ("created_at", DESCENDING)]
             ),
             IndexModel(
                 [
@@ -36,3 +45,57 @@ class Usage(UsageSchema, TenantUserEntity):
         )
         # Return the first usage if it exists, otherwise return None
         return usages[0] if usages else None
+
+
+    @classmethod
+    async def get_latest_leftovers(
+        cls, enrollment_ids: list[str]
+    ) -> dict[str, tuple[datetime, list[Bundle]]]:
+        """
+        Latest usage leftover per enrollment in ONE query (replaces calling
+        get_latest_usage per enrollment). Enrollments without usage are absent.
+        """
+        if not enrollment_ids:
+            return {}
+        pipeline = [
+            {"$match": {"consumptions.enrollment_id": {"$in": enrollment_ids}}},
+            {"$sort": {"created_at": DESCENDING}},
+            {"$unwind": "$consumptions"},
+            {"$match": {"consumptions.enrollment_id": {"$in": enrollment_ids}}},
+            {
+                "$group": {
+                    "_id": "$consumptions.enrollment_id",
+                    "created_at": {"$first": "$created_at"},
+                    "leftover_bundles": {"$first": "$consumptions.leftover_bundles"},
+                }
+            },
+        ]
+        rows = await cls.aggregate(pipeline).to_list()
+        return {
+            row["_id"]: (
+                row["created_at"],
+                [Bundle.model_validate(_plain(b)) for b in row["leftover_bundles"]],
+            )
+            for row in rows
+        }
+
+    # Must not be underscore-prefixed: Beanie/pydantic then never registers it.
+    @after_event(Insert, Save)
+    async def write_through_leftover_cache(self) -> None:
+        """Publish this usage's leftovers as soon as it is persisted."""
+        ts = leftover_cache.usage_ts(self.created_at)
+        entries = {}
+        for consumption in self.consumptions:
+            # First consumption wins, as in Enrollment.get_leftover_bundles.
+            entries.setdefault(
+                consumption.enrollment_id, (ts, consumption.leftover_bundles)
+            )
+        await leftover_cache.set_many(entries)
+
+
+def _plain(bundle: dict) -> dict:
+    """Raw aggregate rows hold BSON Decimal128; Bundle expects Decimal."""
+    quota = bundle.get("quota")
+    if hasattr(quota, "to_decimal"):
+        quota = quota.to_decimal()
+    return {**bundle, "quota": quota}

@@ -110,6 +110,20 @@ async def db(mongo_client: object) -> AsyncGenerator[None]:
     logging.info("Cleaning up database")
 
 
+@pytest_asyncio.fixture(autouse=True)
+async def leftover_redis() -> AsyncGenerator[object]:
+    """Fresh in-memory Redis per test so cache state never leaks between tests."""
+    from fakeredis import FakeAsyncRedis
+
+    from apps.enrollment import leftover_cache
+
+    redis = FakeAsyncRedis()
+    leftover_cache.set_client(redis)
+    yield redis
+    leftover_cache.set_client(None)
+    await redis.aclose()
+
+
 @pytest_asyncio.fixture(scope="session")
 async def client() -> AsyncGenerator[httpx.AsyncClient]:
     """Fixture to provide an AsyncClient for FastAPI app."""

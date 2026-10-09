@@ -6,7 +6,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from apps.enrollment.models import Enrollment
-from apps.enrollment.schemas import AcquisitionType
+from apps.enrollment.schemas import AcquisitionType, Bundle
 
 
 def _variant_clause(variant: str | None) -> dict[str, object]:
@@ -25,13 +25,16 @@ async def enrollment_debt(
     enrollment: Enrollment,
     *,
     asset: str,
+    leftover_bundles: list[Bundle] | None = None,
 ) -> Decimal:
+    if leftover_bundles is None:
+        leftover_bundles = await enrollment.get_leftover_bundles()
     initial = sum(
         bundle.quota for bundle in enrollment.bundles if bundle.asset == asset
     )
     current = sum(
         bundle.quota
-        for bundle in await enrollment.get_leftover_bundles()
+        for bundle in leftover_bundles
         if bundle.asset == asset
     )
     return max(Decimal(0), initial - current - _settled_debt(enrollment))
@@ -76,10 +79,13 @@ async def settle_borrowed_debt(
     settled = Decimal(0)
     now = datetime.now()
 
+    leftovers = await Enrollment.get_leftover_bundles_map(borrowed)
     for enrollment in borrowed:
         if remaining <= 0:
             break
-        debt = await enrollment_debt(enrollment, asset=asset)
+        debt = await enrollment_debt(
+            enrollment, asset=asset, leftover_bundles=leftovers[enrollment.uid]
+        )
         if debt <= 0:
             enrollment.paid_at = now
             await enrollment.save()

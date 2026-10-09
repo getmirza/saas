@@ -5,6 +5,7 @@ from typing import Self
 from beanie.odm.queries.find import FindMany
 from fastapi_mongo_base.models import TenantUserEntity
 
+from . import leftover_cache
 from .schemas import AcquisitionType, Bundle, EnrollmentSchema
 
 
@@ -46,14 +47,39 @@ class Enrollment(EnrollmentSchema, TenantUserEntity):
         return query
 
     async def get_leftover_bundles(self) -> list[Bundle]:
+        return (await self.get_leftover_bundles_map([self]))[self.uid]
+
+    @classmethod
+    async def get_leftover_bundles_map(
+        cls, enrollments: list[Self]
+    ) -> dict[str, list[Bundle]]:
+        """
+        Leftover bundles for many enrollments without per-enrollment queries.
+
+        Redis first (one round trip); misses are resolved with ONE aggregation
+        over usages and written back. Enrollments with no usage use their own
+        bundles. Each call returns fresh Bundle objects safe to mutate.
+        """
         from apps.usage.models import Usage
 
-        latest_usage = await Usage.get_latest_usage(self.uid)
-        if latest_usage:
-            for consumption in latest_usage.consumptions:
-                if consumption.enrollment_id == self.uid:
-                    return consumption.leftover_bundles
-        return self.bundles
+        ids = [e.uid for e in enrollments]
+        cached = await leftover_cache.get_many(ids)
+        misses = [uid for uid in ids if uid not in cached]
+        if misses:
+            latest = await Usage.get_latest_leftovers(misses)
+            await leftover_cache.set_many({
+                uid: (
+                    (leftover_cache.usage_ts(latest[uid][0]), latest[uid][1])
+                    if uid in latest
+                    else (0, None)
+                )
+                for uid in misses
+            })
+            cached |= {uid: latest[uid][1] if uid in latest else None for uid in misses}
+        return {
+            e.uid: e.bundles if cached[e.uid] is None else cached[e.uid]
+            for e in enrollments
+        }
 
     @classmethod
     def get_active_enrollments_base_query(
@@ -155,11 +181,10 @@ class Enrollment(EnrollmentSchema, TenantUserEntity):
         # ]
 
         enrollments = await cls.find(base_query).to_list()
-        quota = 0
-        for enrollment in enrollments:
-            quota += sum(
-                bundle.quota
-                for bundle in await enrollment.get_leftover_bundles()
-                if bundle.asset == asset
-            )
-        return quota
+        leftovers = await cls.get_leftover_bundles_map(enrollments)
+        return sum(
+            bundle.quota
+            for enrollment in enrollments
+            for bundle in leftovers[enrollment.uid]
+            if bundle.asset == asset
+        )

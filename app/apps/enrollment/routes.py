@@ -159,9 +159,10 @@ class EnrollmentRouter(usso_routes.AbstractTenantUSSORouter):
             tenant_id=user.tenant_id,
             **(kwargs | filters),
         )
+        leftovers = await self.model.get_leftover_bundles_map(items)
         items_in_schema = [
             self.list_item_schema(
-                **item.model_dump(), leftover_bundles=await item.get_leftover_bundles()
+                **item.model_dump(), leftover_bundles=leftovers[item.uid]
             )
             for item in items
         ]

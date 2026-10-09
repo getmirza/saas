@@ -65,16 +65,21 @@ async def prepaid_leftover(
         await Enrollment.find(query).to_list(),
         variant,
     )
-    total = Decimal(0)
-    for enrollment in enrollments:
-        if enrollment.meta_data and enrollment.meta_data.get("settlement_only"):
-            continue
-        total += sum(
+    enrollments = [
+        e
+        for e in enrollments
+        if not (e.meta_data and e.meta_data.get("settlement_only"))
+    ]
+    leftovers = await Enrollment.get_leftover_bundles_map(enrollments)
+    return sum(
+        (
             bundle.quota
-            for bundle in await enrollment.get_leftover_bundles()
+            for enrollment in enrollments
+            for bundle in leftovers[enrollment.uid]
             if bundle.asset == asset
-        )
-    return total
+        ),
+        Decimal(0),
+    )
 
 
 async def outstanding_debt(
@@ -104,9 +109,12 @@ async def outstanding_debt(
         await Enrollment.find(query).to_list(),
         variant,
     )
+    leftovers = await Enrollment.get_leftover_bundles_map(enrollments)
     debt = Decimal(0)
     for enrollment in enrollments:
-        debt += await enrollment_debt(enrollment, asset=asset)
+        debt += await enrollment_debt(
+            enrollment, asset=asset, leftover_bundles=leftovers[enrollment.uid]
+        )
     return debt
 
 
