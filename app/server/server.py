@@ -14,6 +14,7 @@ from apps.billing.scheduler import (
 )
 from apps.enrollment.routes import router as enrollment_router
 from apps.usage.routes import router as usage_router
+from utils.tracing import install_tracing
 
 from . import config
 
@@ -78,6 +79,7 @@ app = app_factory.create_app(
     settings=settings,
     lifespan_func=lifespan,
 )
+install_tracing(app)
 
 
 @app.get("/health", include_in_schema=False)

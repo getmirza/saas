@@ -13,7 +13,8 @@ from apps.enrollment.services import borrow_enrollment, get_active_enrollments
 from .models import Usage
 from .schemas import UsageConsumption
 
-TRANSCRIBE_TRIAL_QUOTA = Decimal("12")
+TRANSCRIBE_TRIAL_QUOTA = Decimal("20")
+TRANSCRIBE_TRIAL_MINUTES = 20
 
 
 async def get_or_create_transcribe_trial(
@@ -35,7 +36,10 @@ async def get_or_create_transcribe_trial(
         status="active",
         expire_at=None,
         bundles=[Bundle(asset="coin", quota=TRANSCRIBE_TRIAL_QUOTA)],
-        meta_data={"service": "transcribe", "trial_minutes": 10},
+        meta_data={
+            "service": "transcribe",
+            "trial_minutes": TRANSCRIBE_TRIAL_MINUTES,
+        },
     )
     await trial.save()
     return trial

@@ -27,7 +27,7 @@ async def test_transcribe_uses_one_time_trial_before_postpaid_credit(
             tenant_id=constants.tenant_id_1,
             user_id=user_id,
             asset="coin",
-            amount=Decimal("15"),
+            amount=Decimal("24"),
             meta_data={
                 "service": "transcribe",
                 "audio_duration_seconds": 15 * 60,
@@ -44,17 +44,20 @@ async def test_transcribe_uses_one_time_trial_before_postpaid_credit(
         })
 
         assert trial is not None
-        assert sum(item.amount for item in usage.consumptions) == Decimal("15")
+        assert sum(item.amount for item in usage.consumptions) == Decimal("24")
         assert any(
-            item.enrollment_id == trial.uid and item.amount == Decimal("12")
+            item.enrollment_id == trial.uid and item.amount == Decimal("20")
             for item in usage.consumptions
         )
-        assert not next(
-            item.leftover_bundles
-            for item in usage.consumptions
-            if item.enrollment_id == trial.uid
-        )
-        assert any(item.amount == Decimal("3") for item in usage.consumptions)
+        assert sum(
+            bundle.quota
+            for bundle in next(
+                item.leftover_bundles
+                for item in usage.consumptions
+                if item.enrollment_id == trial.uid
+            )
+        ) == Decimal("0")
+        assert any(item.amount == Decimal("4") for item in usage.consumptions)
 
         second_usage = await create_usage(
             tenant_id=constants.tenant_id_1,
