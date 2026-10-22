@@ -11,9 +11,11 @@ from apps.billing.invoice_routes import router as invoice_router
 from apps.billing.scheduler import (
     create_invoice_scheduler,
     invoice_scheduler_enabled,
+    stop_invoice_scheduler,
 )
 from apps.enrollment.routes import router as enrollment_router
 from apps.usage.routes import router as usage_router
+from utils.sentry_filters import install_sentry_filters, mark_lifespan_startup_complete
 from utils.tracing import install_tracing
 
 from . import config
@@ -49,6 +51,7 @@ def _init_sentry() -> None:
             FastApiIntegration(transaction_style="endpoint"),
         ],
     )
+    install_sentry_filters()
     logger.info(
         "Sentry initialized (environment=%s, release=%s)",
         os.getenv("SENTRY_ENVIRONMENT") or "production",
@@ -68,11 +71,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         if invoice_scheduler_enabled():
             scheduler = create_invoice_scheduler()
             scheduler.start()
+        mark_lifespan_startup_complete()
         try:
             yield
         finally:
             if scheduler is not None:
-                scheduler.shutdown(wait=False)
+                await stop_invoice_scheduler(scheduler)
 
 
 app = app_factory.create_app(
