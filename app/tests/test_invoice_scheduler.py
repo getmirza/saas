@@ -81,7 +81,52 @@ async def test_stop_cancels_run_after_timeout_and_logs_error(
     assert not issuer.finished
     assert scheduler.state == STATE_STOPPED
     errors = [r for r in caplog.records if r.levelno == logging.ERROR]
-    assert any("still running after 0.2s" in r.getMessage() for r in errors)
+    assert any("waited up to 0.2s" in r.getMessage() for r in errors)
+    assert not invoice_scheduler._running_invoice_runs
+
+
+async def test_stop_waits_for_run_submitted_in_the_same_iteration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    issuer = _SlowIssuer(0.3)
+    monkeypatch.setattr(invoice_scheduler, "issue_monthly_invoices", issuer)
+    scheduler = invoice_scheduler.create_invoice_scheduler()
+    scheduler.start()
+    # The cron fires right as shutdown begins: the executor has created the
+    # run's task, but the task has not run yet when the stop starts.
+    executor = scheduler._lookup_executor("default")
+    executor.submit_job(
+        scheduler.get_job(JOB_ID), [datetime.now(invoice_scheduler.TEHRAN)]
+    )
+
+    await invoice_scheduler.stop_invoice_scheduler(scheduler, wait_seconds=5)
+
+    assert issuer.finished
+    assert not issuer.cancelled
+    assert scheduler.state == STATE_STOPPED
+    assert not invoice_scheduler._running_invoice_runs
+
+
+async def test_cancelled_stop_still_shuts_down_and_logs(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    scheduler, issuer = await _start_invoice_run(monkeypatch, seconds=30)
+
+    with caplog.at_level(logging.INFO, logger=invoice_scheduler.__name__):
+        stop = asyncio.create_task(
+            invoice_scheduler.stop_invoice_scheduler(scheduler, wait_seconds=30)
+        )
+        await asyncio.sleep(0.1)  # stop is now waiting for the run
+        # A forced exit cancels the lifespan teardown mid-wait.
+        stop.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await stop
+        await asyncio.sleep(0.05)  # let the deferred shutdown cancel the run
+
+    assert scheduler.state == STATE_STOPPED
+    assert issuer.cancelled
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert any("still running at shutdown" in r.getMessage() for r in errors)
     assert not invoice_scheduler._running_invoice_runs
 
 
