@@ -119,7 +119,9 @@ class EnrollmentSchema(EnrollmentCreateSchema, TenantUserEntitySchema):
     # are compared with it) and None -> "applying" -> "applied" for the
     # creation side effects.
     idempotency_fingerprint: str | None = None
-    side_effects_state: Literal["applying", "applied"] | None = None
+    side_effects_state: Literal["applying", "applied", "failed"] | None = None
+    side_effects_claimed_at: datetime | None = None
+    side_effects_error: str | None = None
 
     @model_validator(mode="after")
     def validate_duration(self) -> Self:

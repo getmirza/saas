@@ -83,8 +83,26 @@ def _patch_mongomock_partial_indexes() -> None:
     Collection.create_indexes = create_indexes
 
 
+def _real_mongo_uri() -> str | None:
+    """
+    A throwaway MongoDB to run tests against instead of mongomock.
+
+    Run with ``-o asyncio_default_test_loop_scope=session``: the client is
+    bound to the event loop it was created on.
+    """
+    if os.getenv("SAAS_TEST_REAL_MONGO", "").lower() in {"1", "true", "yes"}:
+        return os.getenv("MONGO_TEST_URI")
+    return None
+
+
 @pytest.fixture(scope="session")
 def mongo_client() -> AsyncGenerator[object]:
+    real_uri = _real_mongo_uri()
+    if real_uri:
+        from pymongo import AsyncMongoClient
+
+        yield AsyncMongoClient(real_uri)
+        return
     from mongomock_motor import AsyncMongoMockClient
 
     _patch_mongomock_aggregate_to_be_awaitable()
@@ -94,6 +112,14 @@ def mongo_client() -> AsyncGenerator[object]:
 
 # Async setup function to initialize the database with Beanie
 async def init_db(mongo_client: object) -> None:
+    if _real_mongo_uri():
+        name = f"saas_test_{os.getpid()}"
+        await mongo_client.drop_database(name)
+        await init_beanie(
+            database=mongo_client.get_database(name),
+            document_models=get_all_subclasses(base_mongo_models.BaseEntity),
+        )
+        return
     database = mongo_client.get_database("test_db")
 
     original_list_collection_names = database.list_collection_names

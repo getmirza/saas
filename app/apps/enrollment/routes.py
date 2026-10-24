@@ -1,7 +1,7 @@
 import hashlib
 import json
 import logging
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi import Query, Request
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
@@ -24,6 +24,10 @@ from .schemas import (
     QuotasResponseSchema,
 )
 
+# A claim younger than this is treated as a request still applying the side
+# effects; an older "applying" claim was interrupted.
+SIDE_EFFECTS_LEASE = timedelta(minutes=5)
+
 
 def request_fingerprint(data: EnrollmentCreateSchema) -> str:
     """
@@ -44,35 +48,90 @@ def request_fingerprint(data: EnrollmentCreateSchema) -> str:
 
 async def apply_side_effects_once(enrollment: Enrollment, *, tenant_id: str) -> None:
     """
-    Apply a keyed enrollment's side effects exactly once.
+    Apply a keyed enrollment's side effects exactly once, or fail loudly.
 
-    The state moves None -> "applying" -> "applied" through an atomic claim.
-    An enrollment left in "applying" (crash in the middle of the side effects,
-    which settle debt and record payments) is not re-run automatically: doing
-    so could settle the debt twice. It is logged for manual review.
+    The state moves None -> "applying" -> "applied" (or "failed") through an
+    atomic claim. Side effects settle borrowed debt across several
+    enrollments, record a payment and mark an invoice paid; a run that raised
+    or stopped midway may have done part of that, and re-running it could
+    settle the debt twice. So an enrollment whose side effects are not
+    "applied" is never answered with success: the caller gets 503 and keeps
+    the delivery pending (Shop retries and flags it for a human).
     """
     collection = Enrollment.get_pymongo_collection()
+    claimed_at = datetime.now(UTC)
     claimed = await collection.find_one_and_update(
         {"_id": enrollment.id, "side_effects_state": None},
-        {"$set": {"side_effects_state": "applying"}},
+        {
+            "$set": {
+                "side_effects_state": "applying",
+                "side_effects_claimed_at": claimed_at,
+            }
+        },
     )
     if claimed is None:
         current = await collection.find_one(
-            {"_id": enrollment.id}, {"side_effects_state": 1}
+            {"_id": enrollment.id},
+            {"side_effects_state": 1, "side_effects_claimed_at": 1},
         )
         state = (current or {}).get("side_effects_state")
-        if state == "applying":
-            logging.error(
-                "enrollment side effects interrupted, needs review enrollment=%s",
-                enrollment.uid,
-            )
         enrollment.side_effects_state = state
+        if state != "applied":
+            _raise_side_effects_unfinished(enrollment, current or {})
         return
+    # Side effects save the whole document: keep the in-memory copy in step.
     enrollment.side_effects_state = "applying"
-    await apply_enrollment_side_effects(enrollment, tenant_id=tenant_id)
+    enrollment.side_effects_claimed_at = claimed_at
+    try:
+        await apply_enrollment_side_effects(enrollment, tenant_id=tenant_id)
+    except Exception as error:
+        await collection.update_one(
+            {"_id": enrollment.id},
+            {
+                "$set": {
+                    "side_effects_state": "failed",
+                    "side_effects_error": f"{type(error).__name__}: {error}"[:500],
+                }
+            },
+        )
+        logging.exception(
+            "enrollment side effects failed, needs review enrollment=%s",
+            enrollment.uid,
+        )
+        raise
     enrollment.side_effects_state = "applied"
     await collection.update_one(
         {"_id": enrollment.id}, {"$set": {"side_effects_state": "applied"}}
+    )
+
+
+def _raise_side_effects_unfinished(
+    enrollment: Enrollment, current: dict[str, object]
+) -> None:
+    state = current.get("side_effects_state")
+    claimed_at = current.get("side_effects_claimed_at")
+    if isinstance(claimed_at, datetime) and claimed_at.tzinfo is None:
+        claimed_at = claimed_at.replace(tzinfo=UTC)
+    in_progress = (
+        state == "applying"
+        and isinstance(claimed_at, datetime)
+        and datetime.now(UTC) - claimed_at < SIDE_EFFECTS_LEASE
+    )
+    if in_progress:
+        raise BaseHTTPException(
+            503,
+            "enrollment_side_effects_in_progress",
+            "The enrollment is being applied; retry shortly",
+        )
+    logging.error(
+        "enrollment side effects unfinished, needs review enrollment=%s state=%s",
+        enrollment.uid,
+        state,
+    )
+    raise BaseHTTPException(
+        503,
+        "enrollment_side_effects_failed",
+        "The enrollment's billing side effects did not complete; needs review",
     )
 
 

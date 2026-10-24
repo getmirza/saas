@@ -4,6 +4,7 @@ import asyncio
 import os
 import uuid
 from collections.abc import AsyncGenerator
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import httpx
@@ -163,12 +164,59 @@ async def test_interrupted_side_effects_are_not_rerun(
 ) -> None:
     key = f"shop:{uuid.uuid4()}:item-1"
     first = await authenticated_client.post(ENDPOINT, json=_payload(constants, key))
+    old = datetime.now(UTC) - timedelta(hours=1)
     await Enrollment.get_pymongo_collection().update_one(
-        {"uid": first.json()["uid"]}, {"$set": {"side_effects_state": "applying"}}
+        {"uid": first.json()["uid"]},
+        {"$set": {"side_effects_state": "applying", "side_effects_claimed_at": old}},
     )
     replay = await authenticated_client.post(ENDPOINT, json=_payload(constants, key))
-    assert replay.status_code == 201
+    # Never "delivered" while debt settlement may be half done: 503 keeps
+    # Shop's delivery pending until a human looks.
+    assert replay.status_code == 503
+    assert replay.json()["error_code"] == "enrollment_side_effects_failed"
     assert side_effects.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_side_effects_in_progress_answer_retry_later(
+    authenticated_client: httpx.AsyncClient,
+    constants: StaticData,
+    side_effects: AsyncMock,
+) -> None:
+    key = f"shop:{uuid.uuid4()}:item-1"
+    first = await authenticated_client.post(ENDPOINT, json=_payload(constants, key))
+    await Enrollment.get_pymongo_collection().update_one(
+        {"uid": first.json()["uid"]},
+        {
+            "$set": {
+                "side_effects_state": "applying",
+                "side_effects_claimed_at": datetime.now(UTC),
+            }
+        },
+    )
+    replay = await authenticated_client.post(ENDPOINT, json=_payload(constants, key))
+    assert replay.status_code == 503
+    assert replay.json()["error_code"] == "enrollment_side_effects_in_progress"
+
+
+@pytest.mark.asyncio
+async def test_failing_side_effects_are_recorded_and_never_reported_done(
+    authenticated_client: httpx.AsyncClient,
+    constants: StaticData,
+    side_effects: AsyncMock,
+) -> None:
+    side_effects.side_effect = RuntimeError("mongo blip")
+    key = f"shop:{uuid.uuid4()}:item-1"
+    with pytest.raises(RuntimeError):
+        await authenticated_client.post(ENDPOINT, json=_payload(constants, key))
+    stored = await Enrollment.find_one({"idempotency_key": key})
+    assert stored.side_effects_state == "failed"
+    assert "mongo blip" in stored.side_effects_error
+
+    side_effects.side_effect = None
+    replay = await authenticated_client.post(ENDPOINT, json=_payload(constants, key))
+    assert replay.status_code == 503
+    assert side_effects.await_count == 1  # not re-run: it may have half-applied
 
 
 @pytest.mark.asyncio
