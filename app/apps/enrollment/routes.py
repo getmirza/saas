@@ -1,3 +1,5 @@
+import hashlib
+import json
 import logging
 from datetime import datetime
 
@@ -23,13 +25,73 @@ from .schemas import (
 )
 
 
+def request_fingerprint(data: EnrollmentCreateSchema) -> str:
+    """
+    Hash of what the caller asked for, stored when the enrollment is created.
+
+    Side effects later rewrite fields such as ``bundles`` (postpaid debt
+    settlement), so a replay is compared with this, never with the stored
+    document. ``start_at`` (and ``expire_at`` derived from ``duration``)
+    default to "now" and differ between retries, so they are left out.
+    """
+    exclude = {"start_at", "idempotency_key"}
+    if data.duration:
+        exclude.add("expire_at")
+    payload = data.model_dump(mode="json", exclude=exclude)
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+async def apply_side_effects_once(enrollment: Enrollment, *, tenant_id: str) -> None:
+    """
+    Apply a keyed enrollment's side effects exactly once.
+
+    The state moves None -> "applying" -> "applied" through an atomic claim.
+    An enrollment left in "applying" (crash in the middle of the side effects,
+    which settle debt and record payments) is not re-run automatically: doing
+    so could settle the debt twice. It is logged for manual review.
+    """
+    collection = Enrollment.get_pymongo_collection()
+    claimed = await collection.find_one_and_update(
+        {"_id": enrollment.id, "side_effects_state": None},
+        {"$set": {"side_effects_state": "applying"}},
+    )
+    if claimed is None:
+        current = await collection.find_one(
+            {"_id": enrollment.id}, {"side_effects_state": 1}
+        )
+        state = (current or {}).get("side_effects_state")
+        if state == "applying":
+            logging.error(
+                "enrollment side effects interrupted, needs review enrollment=%s",
+                enrollment.uid,
+            )
+        enrollment.side_effects_state = state
+        return
+    enrollment.side_effects_state = "applying"
+    await apply_enrollment_side_effects(enrollment, tenant_id=tenant_id)
+    enrollment.side_effects_state = "applied"
+    await collection.update_one(
+        {"_id": enrollment.id}, {"$set": {"side_effects_state": "applied"}}
+    )
+
+
 def _check_idempotent_replay(existing: Enrollment, requested: Enrollment) -> None:
-    """Reject a key reused for a different enrollment (owner or purchase)."""
+    """
+    Reject a key reused for a different enrollment.
+
+    Only fields side effects never change are compared, plus the fingerprint
+    of the original request (enrollments stored before fingerprints existed
+    are compared on the immutable fields alone).
+    """
     if (
         existing.user_id != requested.user_id
         or existing.purchase_id != requested.purchase_id
         or existing.invoice_id != requested.invoice_id
-        or existing.bundles != requested.bundles
+        or (
+            existing.idempotency_fingerprint is not None
+            and existing.idempotency_fingerprint != requested.idempotency_fingerprint
+        )
     ):
         raise BaseHTTPException(
             409,
@@ -268,6 +330,7 @@ class EnrollmentRouter(usso_routes.AbstractTenantUSSORouter):
             **data.model_dump(exclude=["user_id"]),
         )
         if data.idempotency_key:
+            item.idempotency_fingerprint = request_fingerprint(data)
             existing = await self.model.get_by_idempotency_key(
                 user.tenant_id, data.idempotency_key
             )
@@ -288,12 +351,18 @@ class EnrollmentRouter(usso_routes.AbstractTenantUSSORouter):
                     data.idempotency_key,
                     existing.uid,
                 )
+                # A crash between the insert and the side effects left them
+                # unapplied: apply them now (once).
+                await apply_side_effects_once(existing, tenant_id=user.tenant_id)
                 return self.schema(
                     **existing.model_dump(),
                     leftover_bundles=await existing.get_leftover_bundles(),
                 )
-        else:
-            await item.save()
+            await apply_side_effects_once(item, tenant_id=user.tenant_id)
+            return self.schema(
+                **item.model_dump(), leftover_bundles=await item.get_leftover_bundles()
+            )
+        await item.save()
         await apply_enrollment_side_effects(item, tenant_id=user.tenant_id)
         return self.schema(
             **item.model_dump(), leftover_bundles=await item.get_leftover_bundles()

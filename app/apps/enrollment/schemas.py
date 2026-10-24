@@ -115,6 +115,12 @@ class EnrollmentSchema(EnrollmentCreateSchema, TenantUserEntitySchema):
     # due_date: datetime | None = None
     paid_at: datetime | Literal[False] | None = None
 
+    # Keyed enrollments only: hash of the original create request (replays
+    # are compared with it) and None -> "applying" -> "applied" for the
+    # creation side effects.
+    idempotency_fingerprint: str | None = None
+    side_effects_state: Literal["applying", "applied"] | None = None
+
     @model_validator(mode="after")
     def validate_duration(self) -> Self:
         return self

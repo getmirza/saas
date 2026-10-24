@@ -99,6 +99,79 @@ async def test_key_reused_for_another_enrollment_is_rejected(
 
 
 @pytest.mark.asyncio
+async def test_key_reused_with_other_bundles_or_price_is_rejected(
+    authenticated_client: httpx.AsyncClient,
+    constants: StaticData,
+    side_effects: AsyncMock,
+) -> None:
+    key = f"shop:{uuid.uuid4()}:item-1"
+    await authenticated_client.post(ENDPOINT, json=_payload(constants, key))
+    other_price = await authenticated_client.post(
+        ENDPOINT, json=_payload(constants, key, price=1)
+    )
+    other_bundles = await authenticated_client.post(
+        ENDPOINT,
+        json=_payload(constants, key, bundles=[{"asset": "coin", "quota": 9999}]),
+    )
+    assert other_price.status_code == 409
+    assert other_bundles.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_replay_matches_after_side_effects_rewrote_bundles(
+    authenticated_client: httpx.AsyncClient,
+    constants: StaticData,
+    side_effects: AsyncMock,
+) -> None:
+    """Postpaid settlement rewrites bundles; a retry must still be a replay."""
+    key = f"shop:{uuid.uuid4()}:item-1"
+    first = await authenticated_client.post(ENDPOINT, json=_payload(constants, key))
+    await Enrollment.get_pymongo_collection().update_one(
+        {"uid": first.json()["uid"]},
+        {"$set": {"bundles": [{"asset": "coin", "quota": "97", "order": 1}]}},
+    )
+    second = await authenticated_client.post(ENDPOINT, json=_payload(constants, key))
+    assert second.status_code == 201, second.text
+    assert second.json()["uid"] == first.json()["uid"]
+
+
+@pytest.mark.asyncio
+async def test_side_effects_skipped_by_a_crash_are_applied_on_replay(
+    authenticated_client: httpx.AsyncClient,
+    constants: StaticData,
+    side_effects: AsyncMock,
+) -> None:
+    key = f"shop:{uuid.uuid4()}:item-1"
+    first = await authenticated_client.post(ENDPOINT, json=_payload(constants, key))
+    assert side_effects.await_count == 1
+    # Simulate a crash between the insert and the side effects.
+    await Enrollment.get_pymongo_collection().update_one(
+        {"uid": first.json()["uid"]}, {"$set": {"side_effects_state": None}}
+    )
+    await authenticated_client.post(ENDPOINT, json=_payload(constants, key))
+    await authenticated_client.post(ENDPOINT, json=_payload(constants, key))
+    stored = await Enrollment.find_one({"uid": first.json()["uid"]})
+    assert side_effects.await_count == 2
+    assert stored.side_effects_state == "applied"
+
+
+@pytest.mark.asyncio
+async def test_interrupted_side_effects_are_not_rerun(
+    authenticated_client: httpx.AsyncClient,
+    constants: StaticData,
+    side_effects: AsyncMock,
+) -> None:
+    key = f"shop:{uuid.uuid4()}:item-1"
+    first = await authenticated_client.post(ENDPOINT, json=_payload(constants, key))
+    await Enrollment.get_pymongo_collection().update_one(
+        {"uid": first.json()["uid"]}, {"$set": {"side_effects_state": "applying"}}
+    )
+    replay = await authenticated_client.post(ENDPOINT, json=_payload(constants, key))
+    assert replay.status_code == 201
+    assert side_effects.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_unkeyed_enrollments_keep_old_behaviour(
     authenticated_client: httpx.AsyncClient,
     constants: StaticData,
