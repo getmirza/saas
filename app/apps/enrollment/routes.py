@@ -2,8 +2,10 @@ import logging
 from datetime import datetime
 
 from fastapi import Query, Request
+from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from fastapi_mongo_base.schemas import PaginatedResponse
 from fastapi_mongo_base.utils import usso_routes
+from pymongo.errors import DuplicateKeyError
 
 from apps.billing import PaymentRecord  # noqa: F401 — register document model
 from apps.billing.enrollment_side_effects import apply_enrollment_side_effects
@@ -19,6 +21,21 @@ from .schemas import (
     EnrollmentUpdateSchema,
     QuotasResponseSchema,
 )
+
+
+def _check_idempotent_replay(existing: Enrollment, requested: Enrollment) -> None:
+    """Reject a key reused for a different enrollment (owner or purchase)."""
+    if (
+        existing.user_id != requested.user_id
+        or existing.purchase_id != requested.purchase_id
+        or existing.invoice_id != requested.invoice_id
+        or existing.bundles != requested.bundles
+    ):
+        raise BaseHTTPException(
+            409,
+            "idempotency_key_conflict",
+            "Idempotency key was already used for a different enrollment",
+        )
 
 
 class EnrollmentRouter(usso_routes.AbstractTenantUSSORouter):
@@ -250,7 +267,33 @@ class EnrollmentRouter(usso_routes.AbstractTenantUSSORouter):
             user_id=data.user_id or user.uid,
             **data.model_dump(exclude=["user_id"]),
         )
-        await item.save()
+        if data.idempotency_key:
+            existing = await self.model.get_by_idempotency_key(
+                user.tenant_id, data.idempotency_key
+            )
+            if existing is None:
+                try:
+                    await item.save()
+                except DuplicateKeyError:
+                    # A concurrent request with the same key won the insert.
+                    existing = await self.model.get_by_idempotency_key(
+                        user.tenant_id, data.idempotency_key
+                    )
+                    if existing is None:
+                        raise
+            if existing is not None:
+                _check_idempotent_replay(existing, item)
+                logging.info(
+                    "enrollment replay key=%s enrollment=%s",
+                    data.idempotency_key,
+                    existing.uid,
+                )
+                return self.schema(
+                    **existing.model_dump(),
+                    leftover_bundles=await existing.get_leftover_bundles(),
+                )
+        else:
+            await item.save()
         await apply_enrollment_side_effects(item, tenant_id=user.tenant_id)
         return self.schema(
             **item.model_dump(), leftover_bundles=await item.get_leftover_bundles()

@@ -54,11 +54,41 @@ def _patch_mongomock_aggregate_to_be_awaitable() -> None:
     AsyncMongoMockCollection.aggregate = aggregate
 
 
+def _patch_mongomock_partial_indexes() -> None:
+    """
+    Keep ``partialFilterExpression`` when mongomock creates indexes.
+
+    mongomock's ``create_indexes`` drops the option (its ``create_index`` and
+    unique check support it), so a partial unique index would wrongly reject
+    documents outside the filter, e.g. enrollments without an idempotency key.
+    """
+    from mongomock.collection import Collection
+
+    def create_indexes(
+        self: Collection, indexes: list, session: object = None
+    ) -> list[str]:
+        return [
+            self.create_index(
+                index.document["key"].items(),
+                session=session,
+                expireAfterSeconds=index.document.get("expireAfterSeconds"),
+                unique=index.document.get("unique", False),
+                sparse=index.document.get("sparse", False),
+                name=index.document.get("name"),
+                partialFilterExpression=index.document.get("partialFilterExpression"),
+            )
+            for index in indexes
+        ]
+
+    Collection.create_indexes = create_indexes
+
+
 @pytest.fixture(scope="session")
 def mongo_client() -> AsyncGenerator[object]:
     from mongomock_motor import AsyncMongoMockClient
 
     _patch_mongomock_aggregate_to_be_awaitable()
+    _patch_mongomock_partial_indexes()
     yield AsyncMongoMockClient()
 
 
