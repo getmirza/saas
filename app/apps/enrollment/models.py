@@ -1,15 +1,36 @@
 from datetime import datetime
 from decimal import Decimal
-from typing import Self
+from typing import ClassVar, Self
 
 from beanie.odm.queries.find import FindMany
 from fastapi_mongo_base.models import TenantUserEntity
+from pymongo import ASCENDING, IndexModel
 
 from . import leftover_cache
 from .schemas import AcquisitionType, Bundle, EnrollmentSchema
 
+IDEMPOTENCY_INDEX_NAME = "tenant_idempotency_key_unique"
+
 
 class Enrollment(EnrollmentSchema, TenantUserEntity):
+    class Settings:
+        """Adds the unique index that makes keyed enrollment creation idempotent."""
+
+        indexes: ClassVar[list[IndexModel]] = [
+            *TenantUserEntity.Settings.indexes,
+            IndexModel(
+                [("tenant_id", ASCENDING), ("idempotency_key", ASCENDING)],
+                name=IDEMPOTENCY_INDEX_NAME,
+                unique=True,
+                # Only keyed enrollments: existing and unkeyed ones store null.
+                partialFilterExpression={"idempotency_key": {"$type": "string"}},
+            ),
+        ]
+
+    @classmethod
+    async def get_by_idempotency_key(cls, tenant_id: str, key: str) -> Self | None:
+        return await cls.find_one({"tenant_id": tenant_id, "idempotency_key": key})
+
     @classmethod
     def get_query(
         cls,

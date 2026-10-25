@@ -1,9 +1,13 @@
+import hashlib
+import json
 import logging
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi import Query, Request
+from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from fastapi_mongo_base.schemas import PaginatedResponse
 from fastapi_mongo_base.utils import usso_routes
+from pymongo.errors import DuplicateKeyError
 
 from apps.billing import PaymentRecord  # noqa: F401 — register document model
 from apps.billing.enrollment_side_effects import apply_enrollment_side_effects
@@ -19,6 +23,140 @@ from .schemas import (
     EnrollmentUpdateSchema,
     QuotasResponseSchema,
 )
+
+# A claim younger than this is treated as a request still applying the side
+# effects; an older "applying" claim was interrupted.
+SIDE_EFFECTS_LEASE = timedelta(minutes=5)
+
+
+def request_fingerprint(data: EnrollmentCreateSchema) -> str:
+    """
+    Hash of what the caller asked for, stored when the enrollment is created.
+
+    Side effects later rewrite fields such as ``bundles`` (postpaid debt
+    settlement), so a replay is compared with this, never with the stored
+    document. ``start_at`` (and ``expire_at`` derived from ``duration``)
+    default to "now" and differ between retries, so they are left out.
+    """
+    exclude = {"start_at", "idempotency_key"}
+    if data.duration:
+        exclude.add("expire_at")
+    payload = data.model_dump(mode="json", exclude=exclude)
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+async def apply_side_effects_once(enrollment: Enrollment, *, tenant_id: str) -> None:
+    """
+    Apply a keyed enrollment's side effects exactly once, or fail loudly.
+
+    The state moves None -> "applying" -> "applied" (or "failed") through an
+    atomic claim. Side effects settle borrowed debt across several
+    enrollments, record a payment and mark an invoice paid; a run that raised
+    or stopped midway may have done part of that, and re-running it could
+    settle the debt twice. So an enrollment whose side effects are not
+    "applied" is never answered with success: the caller gets 503 and keeps
+    the delivery pending (Shop retries and flags it for a human).
+    """
+    collection = Enrollment.get_pymongo_collection()
+    claimed_at = datetime.now(UTC)
+    claimed = await collection.find_one_and_update(
+        {"_id": enrollment.id, "side_effects_state": None},
+        {
+            "$set": {
+                "side_effects_state": "applying",
+                "side_effects_claimed_at": claimed_at,
+            }
+        },
+    )
+    if claimed is None:
+        current = await collection.find_one(
+            {"_id": enrollment.id},
+            {"side_effects_state": 1, "side_effects_claimed_at": 1},
+        )
+        state = (current or {}).get("side_effects_state")
+        enrollment.side_effects_state = state
+        if state != "applied":
+            _raise_side_effects_unfinished(enrollment, current or {})
+        return
+    # Side effects save the whole document: keep the in-memory copy in step.
+    enrollment.side_effects_state = "applying"
+    enrollment.side_effects_claimed_at = claimed_at
+    try:
+        await apply_enrollment_side_effects(enrollment, tenant_id=tenant_id)
+    except Exception as error:
+        await collection.update_one(
+            {"_id": enrollment.id},
+            {
+                "$set": {
+                    "side_effects_state": "failed",
+                    "side_effects_error": f"{type(error).__name__}: {error}"[:500],
+                }
+            },
+        )
+        logging.exception(
+            "enrollment side effects failed, needs review enrollment=%s",
+            enrollment.uid,
+        )
+        raise
+    enrollment.side_effects_state = "applied"
+    await collection.update_one(
+        {"_id": enrollment.id}, {"$set": {"side_effects_state": "applied"}}
+    )
+
+
+def _raise_side_effects_unfinished(
+    enrollment: Enrollment, current: dict[str, object]
+) -> None:
+    state = current.get("side_effects_state")
+    claimed_at = current.get("side_effects_claimed_at")
+    if isinstance(claimed_at, datetime) and claimed_at.tzinfo is None:
+        claimed_at = claimed_at.replace(tzinfo=UTC)
+    in_progress = (
+        state == "applying"
+        and isinstance(claimed_at, datetime)
+        and datetime.now(UTC) - claimed_at < SIDE_EFFECTS_LEASE
+    )
+    if in_progress:
+        raise BaseHTTPException(
+            503,
+            "enrollment_side_effects_in_progress",
+            "The enrollment is being applied; retry shortly",
+        )
+    logging.error(
+        "enrollment side effects unfinished, needs review enrollment=%s state=%s",
+        enrollment.uid,
+        state,
+    )
+    raise BaseHTTPException(
+        503,
+        "enrollment_side_effects_failed",
+        "The enrollment's billing side effects did not complete; needs review",
+    )
+
+
+def _check_idempotent_replay(existing: Enrollment, requested: Enrollment) -> None:
+    """
+    Reject a key reused for a different enrollment.
+
+    Only fields side effects never change are compared, plus the fingerprint
+    of the original request (enrollments stored before fingerprints existed
+    are compared on the immutable fields alone).
+    """
+    if (
+        existing.user_id != requested.user_id
+        or existing.purchase_id != requested.purchase_id
+        or existing.invoice_id != requested.invoice_id
+        or (
+            existing.idempotency_fingerprint is not None
+            and existing.idempotency_fingerprint != requested.idempotency_fingerprint
+        )
+    ):
+        raise BaseHTTPException(
+            409,
+            "idempotency_key_conflict",
+            "Idempotency key was already used for a different enrollment",
+        )
 
 
 class EnrollmentRouter(usso_routes.AbstractTenantUSSORouter):
@@ -250,6 +388,39 @@ class EnrollmentRouter(usso_routes.AbstractTenantUSSORouter):
             user_id=data.user_id or user.uid,
             **data.model_dump(exclude=["user_id"]),
         )
+        if data.idempotency_key:
+            item.idempotency_fingerprint = request_fingerprint(data)
+            existing = await self.model.get_by_idempotency_key(
+                user.tenant_id, data.idempotency_key
+            )
+            if existing is None:
+                try:
+                    await item.save()
+                except DuplicateKeyError:
+                    # A concurrent request with the same key won the insert.
+                    existing = await self.model.get_by_idempotency_key(
+                        user.tenant_id, data.idempotency_key
+                    )
+                    if existing is None:
+                        raise
+            if existing is not None:
+                _check_idempotent_replay(existing, item)
+                logging.info(
+                    "enrollment replay key=%s enrollment=%s",
+                    data.idempotency_key,
+                    existing.uid,
+                )
+                # A crash between the insert and the side effects left them
+                # unapplied: apply them now (once).
+                await apply_side_effects_once(existing, tenant_id=user.tenant_id)
+                return self.schema(
+                    **existing.model_dump(),
+                    leftover_bundles=await existing.get_leftover_bundles(),
+                )
+            await apply_side_effects_once(item, tenant_id=user.tenant_id)
+            return self.schema(
+                **item.model_dump(), leftover_bundles=await item.get_leftover_bundles()
+            )
         await item.save()
         await apply_enrollment_side_effects(item, tenant_id=user.tenant_id)
         return self.schema(

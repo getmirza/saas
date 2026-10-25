@@ -70,3 +70,13 @@ We welcome contributions from the community. If you wish to contribute to the SD
 
 ## License
 Distributed under the Apache 2.0 License. See LICENSE for more information.
+## Idempotent enrollment creation
+
+`POST /enrollments` accepts an optional `idempotency_key`. A repeated request
+with the same key (per tenant) returns the enrollment created by the first one
+and applies no side effects again; a key reused for a different owner,
+purchase, invoice or bundles is rejected with `409 idempotency_key_conflict`.
+Shop sends `shop:<purchase>:<item>` so a retried delivery never grants a
+purchase twice. The unique index `tenant_idempotency_key_unique` is partial
+(string keys only), so existing enrollments are unaffected; Beanie creates it
+at startup.

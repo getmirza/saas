@@ -68,6 +68,11 @@ class EnrollmentCreateSchema(BaseModel):
 
     due_date: datetime | None = None
 
+    # One enrollment per key and tenant: a retried delivery (for example Shop
+    # delivering a paid basket item, key ``shop:<purchase>:<item>``) returns the
+    # enrollment created by the first call instead of granting it again.
+    idempotency_key: str | None = Field(default=None, min_length=8, max_length=255)
+
     model_config = ConfigDict(allow_inf_nan=True)
 
     @model_validator(mode="after")
@@ -109,6 +114,14 @@ class EnrollmentSchema(EnrollmentCreateSchema, TenantUserEntitySchema):
 
     # due_date: datetime | None = None
     paid_at: datetime | Literal[False] | None = None
+
+    # Keyed enrollments only: hash of the original create request (replays
+    # are compared with it) and None -> "applying" -> "applied" for the
+    # creation side effects.
+    idempotency_fingerprint: str | None = None
+    side_effects_state: Literal["applying", "applied", "failed"] | None = None
+    side_effects_claimed_at: datetime | None = None
+    side_effects_error: str | None = None
 
     @model_validator(mode="after")
     def validate_duration(self) -> Self:
