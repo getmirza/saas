@@ -4,6 +4,7 @@ from fastapi import Request
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from fastapi_mongo_base.schemas import PaginatedResponse
 from fastapi_mongo_base.utils import usso_routes
+from pymongo.errors import DuplicateKeyError
 
 from apps.config.models import Configuration
 from apps.enrollment.models import Enrollment
@@ -194,16 +195,37 @@ class UsageRouter(usso_routes.AbstractTenantUSSORouter):
         user = await self.get_user(request)
         cancelled_by = usage_actor(user)
 
+        # A partner cancels a usage it created for one of its users, so the
+        # lookup is by tenant and uid, not by the owner of the usage.
         item: Usage = await self.model.get_item(
-            uid, user_id=None, tenant_id=user.tenant_id
+            uid, tenant_id=user.tenant_id, ignore_user_id=True
         )
 
         if not item:
             raise BaseHTTPException(
                 status_code=404,
-                error="item_not_found",
+                error_code="item_not_found",
                 message=f"{self.model.__name__.capitalize()} not found",
             )
+
+        if any(c.amount < 0 for c in item.consumptions):
+            raise BaseHTTPException(
+                status_code=409,
+                error_code="usage_is_reversal",
+                message="A reversal cannot be cancelled again",
+            )
+
+        # One usage has at most one reversal: a repeated cancel (retry, double
+        # click, concurrent partner) returns it instead of crediting again. The
+        # unique (tenant_id, idempotency_key) index also settles races.
+        cancel_key = f"cancel:{item.uid}"
+        existing = await Usage.find_one({
+            "tenant_id": user.tenant_id,
+            "idempotency_key": cancel_key,
+            "is_deleted": False,
+        })
+        if existing:
+            return existing
 
         cancel_consumptions = []
         enrollment_ids = [c.enrollment_id for c in item.consumptions]
@@ -241,8 +263,19 @@ class UsageRouter(usso_routes.AbstractTenantUSSORouter):
             actor_type=cancelled_by[0],
             actor_id=cancelled_by[1],
             consumptions=cancel_consumptions,
+            idempotency_key=cancel_key,
         )
-        await cancel_item.save()
+        try:
+            await cancel_item.save()
+        except DuplicateKeyError:
+            existing = await Usage.find_one({
+                "tenant_id": user.tenant_id,
+                "idempotency_key": cancel_key,
+                "is_deleted": False,
+            })
+            if existing:
+                return existing
+            raise
         return cancel_item
 
 
