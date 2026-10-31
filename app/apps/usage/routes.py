@@ -194,14 +194,16 @@ class UsageRouter(usso_routes.AbstractTenantUSSORouter):
         user = await self.get_user(request)
         cancelled_by = usage_actor(user)
 
+        # A partner cancels a usage it created for one of its users, so the
+        # lookup is by tenant and uid, not by the owner of the usage.
         item: Usage = await self.model.get_item(
-            uid, user_id=None, tenant_id=user.tenant_id
+            uid, tenant_id=user.tenant_id, ignore_user_id=True
         )
 
         if not item:
             raise BaseHTTPException(
                 status_code=404,
-                error="item_not_found",
+                error_code="item_not_found",
                 message=f"{self.model.__name__.capitalize()} not found",
             )
 
