@@ -8,6 +8,7 @@ from pymongo.errors import DuplicateKeyError
 
 from apps.config.models import Configuration
 from apps.enrollment.models import Enrollment
+from utils.access import is_own, own_ids, require_scope
 
 from .actor import usage_actor
 from .models import Usage
@@ -155,8 +156,15 @@ class UsageRouter(usso_routes.AbstractTenantUSSORouter):
             AuthorizationException:
                 If the user is not authorized to create an enrollment.
         """
-        # only business can create usage
         user = await self.get_user(request)
+        # A person spends their own coins; charging anyone else needs a scope.
+        if not is_own(user, user_id=data.user_id, workspace_id=data.workspace_id):
+            require_scope(
+                user,
+                self.resource_path,
+                "create",
+                {"user_id": data.user_id, "workspace_id": data.workspace_id},
+            )
         actor_type, actor_id = usage_actor(user)
         user_id = data.user_id or user.uid
         workspace_id = data.workspace_id or getattr(user, "workspace_id", None)
@@ -206,6 +214,17 @@ class UsageRouter(usso_routes.AbstractTenantUSSORouter):
                 status_code=404,
                 error_code="item_not_found",
                 message=f"{self.model.__name__.capitalize()} not found",
+            )
+
+        # A person may cancel only a usage they recorded themselves (a hold);
+        # refunding what a service charged them needs a scope.
+        recorded_it = (item.actor_type, item.actor_id) == cancelled_by
+        if not (recorded_it and item.user_id in own_ids(user)):
+            require_scope(
+                user,
+                self.resource_path,
+                "update",
+                {"user_id": item.user_id, "workspace_id": item.workspace_id},
             )
 
         if any(c.amount < 0 for c in item.consumptions):
