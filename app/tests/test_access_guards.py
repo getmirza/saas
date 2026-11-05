@@ -67,6 +67,15 @@ def act_as(monkeypatch: pytest.MonkeyPatch) -> Callable[[UserData], None]:
     return use
 
 
+@pytest.fixture(autouse=True)
+async def remove_test_coins() -> AsyncIterator[None]:
+    """Spending creates debt enrollments; drop them so other tests' counts hold."""
+    yield
+    owners = {"user_id": {"$regex": "^(alice|bob)-"}}
+    for model in (Enrollment, Usage, Invoice):
+        await model.find(owners).delete()
+
+
 @pytest.fixture
 def alice() -> str:
     return f"alice-{uuid4()}"

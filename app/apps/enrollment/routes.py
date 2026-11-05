@@ -9,7 +9,7 @@ from fastapi_mongo_base.schemas import PaginatedResponse
 from fastapi_mongo_base.utils import usso_routes
 from pymongo.errors import DuplicateKeyError
 
-from apps.billing import PaymentRecord  # noqa: F401 — register document model
+from apps.billing import PaymentRecord  # ruff: ignore[F401] — register document model
 from apps.billing.enrollment_side_effects import apply_enrollment_side_effects
 from server.config import Settings
 from utils.access import is_own, require_scope

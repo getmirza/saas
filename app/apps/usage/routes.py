@@ -5,6 +5,7 @@ from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from fastapi_mongo_base.schemas import PaginatedResponse
 from fastapi_mongo_base.utils import usso_routes
 from pymongo.errors import DuplicateKeyError
+from usso import UserData
 
 from apps.config.models import Configuration
 from apps.enrollment.models import Enrollment
@@ -188,6 +189,22 @@ class UsageRouter(usso_routes.AbstractTenantUSSORouter):
         await item.save()
         return item
 
+    def _require_cancel_permission(self, user: UserData, item: Usage) -> None:
+        """
+        A person may cancel only a usage they recorded themselves (a hold).
+
+        Refunding what a service charged them, or touching another user's
+        usage, needs a scope.
+        """
+        recorded_it = (item.actor_type, item.actor_id) == usage_actor(user)
+        if not (recorded_it and item.user_id in own_ids(user)):
+            require_scope(
+                user,
+                self.resource_path,
+                "update",
+                {"user_id": item.user_id, "workspace_id": item.workspace_id},
+            )
+
     async def cancel_item(self, request: Request, uid: str) -> Usage:
         """
         Cancel a usage item.
@@ -216,16 +233,7 @@ class UsageRouter(usso_routes.AbstractTenantUSSORouter):
                 message=f"{self.model.__name__.capitalize()} not found",
             )
 
-        # A person may cancel only a usage they recorded themselves (a hold);
-        # refunding what a service charged them needs a scope.
-        recorded_it = (item.actor_type, item.actor_id) == cancelled_by
-        if not (recorded_it and item.user_id in own_ids(user)):
-            require_scope(
-                user,
-                self.resource_path,
-                "update",
-                {"user_id": item.user_id, "workspace_id": item.workspace_id},
-            )
+        self._require_cancel_permission(user, item)
 
         if any(c.amount < 0 for c in item.consumptions):
             raise BaseHTTPException(
