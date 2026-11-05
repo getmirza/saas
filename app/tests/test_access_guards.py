@@ -55,7 +55,7 @@ def api_key(scopes: list[str]) -> UserData:
 @pytest.fixture
 def act_as(monkeypatch: pytest.MonkeyPatch) -> Callable[[UserData], None]:
     def use(caller: UserData) -> None:
-        async def get_user(
+        async def get_user(  # ruff: ignore[unused-async] -- replaces an async method
             self: usso_routes.AbstractUSSORouterBase,
             request: object,
             **kwargs: object,
