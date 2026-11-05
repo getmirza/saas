@@ -26,19 +26,25 @@ from tests.constants import StaticData
 
 TENANT = StaticData.tenant_id_1
 SERVICE_SCOPES = ["manage:finance/*/*"]
-# What a signed-in person gets from their workspace role.
-PERSON_SCOPES = ["read:finance/*/*?workspace_id={workspace_id}"]
 # A partner key: may call the AI toolkit, has no finance scope.
 PARTNER_SCOPES = ["create:ai/ai-toolkit/*"]
 
 
-def person(user_id: str) -> UserData:
+def person(user_id: str, workspace_id: str | None = None) -> UserData:
+    """
+    A signed-in person as USSO issues them.
+
+    Their workspace role gives ``read:finance/*/*?workspace_id=<their
+    workspace>``, with the placeholder already filled in; with no team the
+    workspace is their personal one (their own id).
+    """
+    workspace_id = workspace_id or user_id
     return UserData(
         sub=user_id,
         tenant_id=TENANT,
-        workspace_id=user_id,
+        workspace_id=workspace_id,
         amr=["password"],
-        scopes=PERSON_SCOPES,
+        scopes=[f"read:finance/*/*?workspace_id={workspace_id}"],
     )
 
 
@@ -84,6 +90,23 @@ def alice() -> str:
 @pytest.fixture
 def bob() -> str:
     return f"bob-{uuid4()}"
+
+
+@pytest.fixture
+async def team(bob: str) -> AsyncIterator[str]:
+    """A team workspace with a 10-coin pool that Bob bought."""
+    team_id = f"team-{uuid4()}"
+    pool = Enrollment(
+        tenant_id=TENANT,
+        user_id=bob,
+        workspace_id=team_id,
+        status="active",
+        price=0,
+        bundles=[{"asset": "coin", "quota": 10}],
+    )
+    await pool.save()
+    yield team_id
+    await pool.delete()
 
 
 @pytest.fixture
@@ -137,6 +160,46 @@ async def test_a_person_cannot_charge_another_user(
 
     response = await client.post(
         "/usages", json={"asset": "coin", "amount": 3, "user_id": bob}
+    )
+
+    assert response.status_code == 403, response.text
+    assert await Usage.find({"user_id": bob}).count() == 0
+
+
+async def test_a_team_member_can_spend_from_the_team_pool(
+    client: httpx.AsyncClient, act_as: Callable, alice: str, team: str
+) -> None:
+    act_as(person(alice, workspace_id=team))
+
+    response = await client.post(
+        "/usages",
+        json={"asset": "coin", "amount": 3, "user_id": alice, "workspace_id": team},
+    )
+
+    assert response.status_code == 201, response.text
+
+
+async def test_a_person_cannot_spend_from_a_team_they_are_not_signed_into(
+    client: httpx.AsyncClient, act_as: Callable, alice: str, team: str
+) -> None:
+    act_as(person(alice))
+
+    response = await client.post(
+        "/usages",
+        json={"asset": "coin", "amount": 3, "user_id": alice, "workspace_id": team},
+    )
+
+    assert response.status_code == 403, response.text
+
+
+async def test_a_person_cannot_charge_another_user_inside_their_own_workspace(
+    client: httpx.AsyncClient, act_as: Callable, alice: str, bob: str
+) -> None:
+    act_as(person(alice))
+
+    response = await client.post(
+        "/usages",
+        json={"asset": "coin", "amount": 3, "user_id": bob, "workspace_id": alice},
     )
 
     assert response.status_code == 403, response.text
@@ -241,6 +304,50 @@ async def test_a_person_cannot_read_another_users_balance(
 
     response = await client.get(
         "/enrollments/quotas", params={"asset": "coin", "user_id": bob}
+    )
+
+    assert response.status_code == 403, response.text
+
+
+async def test_naming_your_own_workspace_does_not_open_another_users_balance(
+    client: httpx.AsyncClient,
+    act_as: Callable,
+    alice: str,
+    bob: str,
+    bob_enrollment: Enrollment,
+) -> None:
+    # Alice's scope matches workspace_id=alice; asking for Bob's user_id
+    # next to it must not borrow that match.
+    act_as(person(alice))
+
+    response = await client.get(
+        "/enrollments/quotas",
+        params={"asset": "coin", "user_id": bob, "workspace_id": alice},
+    )
+
+    assert response.status_code == 403, response.text
+
+
+async def test_a_team_member_can_read_the_team_balance(
+    client: httpx.AsyncClient, act_as: Callable, alice: str, team: str
+) -> None:
+    act_as(person(alice, workspace_id=team))
+
+    response = await client.get(
+        "/enrollments/quotas", params={"asset": "coin", "workspace_id": team}
+    )
+
+    assert response.status_code == 200, response.text
+    assert Decimal(str(response.json()["available"])) >= Decimal(10)
+
+
+async def test_a_person_cannot_read_a_team_they_are_not_signed_into(
+    client: httpx.AsyncClient, act_as: Callable, alice: str, team: str
+) -> None:
+    act_as(person(alice))
+
+    response = await client.get(
+        "/enrollments/quotas", params={"asset": "coin", "workspace_id": team}
     )
 
     assert response.status_code == 403, response.text
