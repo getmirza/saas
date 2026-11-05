@@ -256,9 +256,10 @@ class UsageRouter(usso_routes.AbstractTenantUSSORouter):
 
         cancel_consumptions = []
         enrollment_ids = [c.enrollment_id for c in item.consumptions]
-        enrollments = await Enrollment.find(
-            {"uid": {"$in": enrollment_ids}, "is_deleted": False}
-        ).to_list()
+        enrollments = await Enrollment.find({
+            "uid": {"$in": enrollment_ids},
+            "is_deleted": False,
+        }).to_list()
         enrollments_by_id = {e.uid: e for e in enrollments}
 
         for consumption in item.consumptions:

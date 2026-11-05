@@ -81,9 +81,7 @@ class InvoiceRouter(usso_routes.AbstractTenantUSSORouter):
 
         workspace_id = getattr(user, "workspace_id", None)
         owns_invoice = item.user_id == user.user_id
-        shares_workspace = bool(
-            item.workspace_id and item.workspace_id == workspace_id
-        )
+        shares_workspace = bool(item.workspace_id and item.workspace_id == workspace_id)
         # Holding an API key is not a permission: a service reads someone
         # else's invoice only with a read scope (Shop has one).
         if not (owns_invoice or shares_workspace) and not has_scope(
