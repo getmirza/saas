@@ -9,9 +9,10 @@ from fastapi_mongo_base.schemas import PaginatedResponse
 from fastapi_mongo_base.utils import usso_routes
 from pymongo.errors import DuplicateKeyError
 
-from apps.billing import PaymentRecord  # noqa: F401 — register document model
+from apps.billing import PaymentRecord  # ruff: ignore[unused-import] — register document model
 from apps.billing.enrollment_side_effects import apply_enrollment_side_effects
 from server.config import Settings
+from utils.access import require_own_or_scope, require_scope
 
 from .billing_scope import resolve_billing_scope
 from .billing_snapshot import build_billing_snapshot
@@ -197,6 +198,15 @@ class EnrollmentRouter(usso_routes.AbstractTenantUSSORouter):
             user_id=user_id,
             workspace_id=workspace_id or getattr(user, "workspace_id", None),
         )
+        # Judge the balance actually read (after personal-workspace mapping):
+        # a person reads their own; anyone else's needs a read scope.
+        require_own_or_scope(
+            user,
+            self.resource_path,
+            "read",
+            user_id=scoped_user_id,
+            workspace_id=scoped_workspace_id,
+        )
 
         snapshot = await build_billing_snapshot(
             tenant_id=user.tenant_id,
@@ -373,15 +383,16 @@ class EnrollmentRouter(usso_routes.AbstractTenantUSSORouter):
             - AuthorizationException:
                 If the user is not authorized to create an enrollment.
         """
-        # only business can create enrollment
         user = await self.get_user(request)
-
-        if data.user_id:
-            await self.authorize(
-                action="create",
-                user=user,
-                filter_data=data.model_dump(exclude_none=True),
-            )
+        # Coins are granted only by a service (shop, rewards), never by the
+        # person who receives them.
+        require_scope(
+            user,
+            self.resource_path,
+            "create",
+            user_id=data.user_id,
+            workspace_id=data.workspace_id,
+        )
 
         item = self.model(
             tenant_id=user.tenant_id,
@@ -427,9 +438,24 @@ class EnrollmentRouter(usso_routes.AbstractTenantUSSORouter):
             **item.model_dump(), leftover_bundles=await item.get_leftover_bundles()
         )
 
+    async def _require_change_scope(
+        self, request: Request, uid: str, action: str
+    ) -> None:
+        """Changing an enrollment (status, paid_at, debt) is for services only."""
+        user = await self.get_user(request)
+        item: Enrollment = await self.get_item(uid=uid, tenant_id=user.tenant_id)
+        require_scope(
+            user,
+            self.resource_path,
+            action,
+            user_id=item.user_id,
+            workspace_id=item.workspace_id,
+        )
+
     async def update_item(
         self, request: Request, uid: str, data: EnrollmentUpdateSchema
     ) -> EnrollmentDetailSchema:
+        await self._require_change_scope(request, uid, "update")
         item: Enrollment = await super().update_item(
             request, uid, data.model_dump(exclude_unset=True)
         )
@@ -438,6 +464,7 @@ class EnrollmentRouter(usso_routes.AbstractTenantUSSORouter):
         )
 
     async def delete_item(self, request: Request, uid: str) -> EnrollmentDetailSchema:
+        await self._require_change_scope(request, uid, "delete")
         return await super().delete_item(request, uid)
 
 

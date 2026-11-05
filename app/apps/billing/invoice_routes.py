@@ -4,6 +4,7 @@ from fastapi_mongo_base.schemas import PaginatedResponse
 from fastapi_mongo_base.utils import usso_routes
 
 from server.config import Settings
+from utils.access import has_scope, require_scope
 
 from .invoice_models import Invoice
 from .invoice_schemas import (
@@ -80,11 +81,15 @@ class InvoiceRouter(usso_routes.AbstractTenantUSSORouter):
 
         workspace_id = getattr(user, "workspace_id", None)
         owns_invoice = item.user_id == user.user_id
-        shares_workspace = bool(
-            item.workspace_id and item.workspace_id == workspace_id
-        )
-        if not request.headers.get("x-api-key") and not (
-            owns_invoice or shares_workspace
+        shares_workspace = bool(item.workspace_id and item.workspace_id == workspace_id)
+        # Holding an API key is not a permission: a service reads someone
+        # else's invoice only with a read scope (Shop has one).
+        if not (owns_invoice or shares_workspace) and not has_scope(
+            user,
+            self.resource_path,
+            "read",
+            user_id=item.user_id,
+            workspace_id=item.workspace_id,
         ):
             raise BaseHTTPException(403, "forbidden", "Invoice access denied")
         return InvoiceResponseSchema.model_validate(item.model_dump())
@@ -95,10 +100,15 @@ class InvoiceRouter(usso_routes.AbstractTenantUSSORouter):
         tenant_id: str | None = None,
     ) -> InvoiceIssueResponse:
         user = await self.get_user(request)
-        if not request.headers.get("x-api-key"):
-            await self.authorize(action="admin", user=user, filter_data=None)
+        # Issuing moves every debtor's due date, so it needs an admin scope,
+        # and only for the caller's own tenant.
+        require_scope(user, self.resource_path, "admin")
+        if tenant_id and tenant_id != user.tenant_id:
+            raise BaseHTTPException(
+                403, "forbidden", "Invoices can be issued only for your own tenant"
+            )
         result = await issue_monthly_invoices(
-            tenant_id=tenant_id or user.tenant_id,
+            tenant_id=user.tenant_id,
             force=True,
         )
         return InvoiceIssueResponse.model_validate(result)
