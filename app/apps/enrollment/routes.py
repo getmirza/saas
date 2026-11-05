@@ -12,7 +12,7 @@ from pymongo.errors import DuplicateKeyError
 from apps.billing import PaymentRecord  # ruff: ignore[unused-import] — register document model
 from apps.billing.enrollment_side_effects import apply_enrollment_side_effects
 from server.config import Settings
-from utils.access import is_own, require_scope
+from utils.access import require_own_or_scope, require_scope
 
 from .billing_scope import resolve_billing_scope
 from .billing_snapshot import build_billing_snapshot
@@ -191,20 +191,21 @@ class EnrollmentRouter(usso_routes.AbstractTenantUSSORouter):
         Retrieve the total quotas of an asset for a user or a workspace
         """
         user = await self.get_user(request)
-        # A person reads their own balance; anyone else's needs a read scope.
-        if not is_own(user, user_id=user_id, workspace_id=workspace_id):
-            require_scope(
-                user,
-                self.resource_path,
-                "read",
-                {"user_id": user_id, "workspace_id": workspace_id},
-            )
         # Toolkit historically sent variant="" ; treat blank as unrestricted.
         variant = variant or None
         scoped_user_id, scoped_workspace_id = resolve_billing_scope(
             authenticated_user_id=user.uid,
             user_id=user_id,
             workspace_id=workspace_id or getattr(user, "workspace_id", None),
+        )
+        # Judge the balance actually read (after personal-workspace mapping):
+        # a person reads their own; anyone else's needs a read scope.
+        require_own_or_scope(
+            user,
+            self.resource_path,
+            "read",
+            user_id=scoped_user_id,
+            workspace_id=scoped_workspace_id,
         )
 
         snapshot = await build_billing_snapshot(
@@ -389,7 +390,8 @@ class EnrollmentRouter(usso_routes.AbstractTenantUSSORouter):
             user,
             self.resource_path,
             "create",
-            {"user_id": data.user_id, "workspace_id": data.workspace_id},
+            user_id=data.user_id,
+            workspace_id=data.workspace_id,
         )
 
         item = self.model(
@@ -446,7 +448,8 @@ class EnrollmentRouter(usso_routes.AbstractTenantUSSORouter):
             user,
             self.resource_path,
             action,
-            {"user_id": item.user_id, "workspace_id": item.workspace_id},
+            user_id=item.user_id,
+            workspace_id=item.workspace_id,
         )
 
     async def update_item(

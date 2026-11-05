@@ -9,7 +9,7 @@ from usso import UserData
 
 from apps.config.models import Configuration
 from apps.enrollment.models import Enrollment
-from utils.access import is_own, own_ids, require_scope
+from utils.access import own_ids, require_own_or_scope, require_scope
 
 from .actor import usage_actor
 from .models import Usage
@@ -91,24 +91,6 @@ class UsageRouter(usso_routes.AbstractTenantUSSORouter):
             actor_type=actor_type,
             actor_id=actor_id,
         )
-        user = await self.get_user(request)
-        user_id = user_id or user.uid
-        items, total = await self.model.list_total_combined(
-            user_id=user_id,
-            tenant_id=user.tenant_id,
-            offset=offset,
-            limit=limit,
-            asset=asset,
-            variant=variant,
-            created_at_from=created_at_from,
-            created_at_to=created_at_to,
-        )
-
-        items_in_schema = [self.list_item_schema(**item.model_dump()) for item in items]
-
-        return PaginatedResponse(
-            items=items_in_schema, offset=offset, limit=limit, total=total
-        )
 
     async def retrieve_item(self, request: Request, uid: str) -> UsageSchema:
         user = await self.get_user(request)
@@ -159,13 +141,13 @@ class UsageRouter(usso_routes.AbstractTenantUSSORouter):
         """
         user = await self.get_user(request)
         # A person spends their own coins; charging anyone else needs a scope.
-        if not is_own(user, user_id=data.user_id, workspace_id=data.workspace_id):
-            require_scope(
-                user,
-                self.resource_path,
-                "create",
-                {"user_id": data.user_id, "workspace_id": data.workspace_id},
-            )
+        require_own_or_scope(
+            user,
+            self.resource_path,
+            "create",
+            user_id=data.user_id,
+            workspace_id=data.workspace_id,
+        )
         actor_type, actor_id = usage_actor(user)
         user_id = data.user_id or user.uid
         workspace_id = data.workspace_id or getattr(user, "workspace_id", None)
@@ -202,7 +184,8 @@ class UsageRouter(usso_routes.AbstractTenantUSSORouter):
                 user,
                 self.resource_path,
                 "update",
-                {"user_id": item.user_id, "workspace_id": item.workspace_id},
+                user_id=item.user_id,
+                workspace_id=item.workspace_id,
             )
 
     async def cancel_item(self, request: Request, uid: str) -> Usage:

@@ -88,7 +88,8 @@ class InvoiceRouter(usso_routes.AbstractTenantUSSORouter):
             user,
             self.resource_path,
             "read",
-            {"user_id": item.user_id, "workspace_id": item.workspace_id},
+            user_id=item.user_id,
+            workspace_id=item.workspace_id,
         ):
             raise BaseHTTPException(403, "forbidden", "Invoice access denied")
         return InvoiceResponseSchema.model_validate(item.model_dump())
