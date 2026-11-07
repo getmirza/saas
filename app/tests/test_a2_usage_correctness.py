@@ -156,7 +156,9 @@ async def test_concurrent_usages_are_both_deducted(
     user_id = f"user-{uuid4()}"
     service = UserData(sub=f"svc-{uuid4()}", tenant_id=tenant, scopes=["*:*"])
 
-    async def get_user(self: object, request: object, **kwargs: object) -> UserData:
+    async def get_user(  # ruff: ignore[unused-async] -- replaces an async method
+        self: object, request: object, **kwargs: object
+    ) -> UserData:
         return service
 
     monkeypatch.setattr(usso_routes.AbstractUSSORouterBase, "get_user", get_user)
@@ -191,7 +193,9 @@ async def test_concurrent_borrows_are_both_recorded_as_debt(
     user_id = f"user-{uuid4()}"
     service = UserData(sub=f"svc-{uuid4()}", tenant_id=tenant, scopes=["*:*"])
 
-    async def get_user(self: object, request: object, **kwargs: object) -> UserData:
+    async def get_user(  # ruff: ignore[unused-async] -- replaces an async method
+        self: object, request: object, **kwargs: object
+    ) -> UserData:
         return service
 
     monkeypatch.setattr(usso_routes.AbstractUSSORouterBase, "get_user", get_user)

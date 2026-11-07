@@ -19,7 +19,7 @@ import asyncio
 import logging
 import os
 import time
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncGenerator, Iterable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
@@ -62,7 +62,7 @@ async def _try_acquire(key: str, token: str) -> bool:
 
 
 @asynccontextmanager
-async def hold(keys: Iterable[str]) -> AsyncIterator[None]:
+async def hold(keys: Iterable[str]) -> AsyncGenerator[None]:
     """Hold every lease in ``keys`` for the duration of the block."""
     token = uuid4().hex
     held: list[str] = []
@@ -79,7 +79,7 @@ async def hold(keys: Iterable[str]) -> AsyncIterator[None]:
                     raise BaseHTTPException(
                         status_code=503,
                         error_code="usage_busy",
-                        message="Another usage for the same coins is in progress; retry",
+                        message="A usage for the same coins is in progress; retry",
                     )
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 0.2)
