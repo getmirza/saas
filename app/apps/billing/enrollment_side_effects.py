@@ -99,6 +99,7 @@ async def apply_purchase_side_effects(
             asset=asset,
             variant=enrollment.variant,
             amount=settle_capacity,
+            invoice_id=enrollment.invoice_id,
         )
         remaining = settle_capacity - settled
         meta = {

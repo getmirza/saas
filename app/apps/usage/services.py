@@ -10,6 +10,7 @@ from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import AcquisitionType, Bundle, FreemiumQuota
 from apps.enrollment.services import borrow_enrollment, get_active_enrollments
 
+from . import usage_lock
 from .models import Usage
 from .schemas import UsageConsumption
 
@@ -162,6 +163,7 @@ async def select_enrollment(
     enrollment_id: str | None = None,
     workspace_id: str | None = None,
     allow_trial: bool = False,
+    exclude_ids: set[str] | None = None,
 ) -> tuple[list[tuple[Enrollment, Decimal]], Decimal]:
     residual = amount
     selected_enrollments = []
@@ -188,6 +190,10 @@ async def select_enrollment(
         variant=variant,
         enrollment_id=enrollment_id,
     )
+    if exclude_ids:
+        active_enrollments = [
+            e for e in active_enrollments if e.uid not in exclude_ids
+        ]
 
     if allow_trial:
         active_enrollments.sort(
@@ -294,6 +300,10 @@ async def create_usage(
 
     # Personal gifted/purchased packs (no workspace_id) remain usable when
     # the task runs under a team workspace but the pool is empty.
+    # Pass 1 already drained every enrollment it saw. The personal query can
+    # return those same enrollments again (workspace_id == user_id, or a team
+    # pack bought by this user), with leftovers read before this usage, so
+    # they are excluded: one enrollment is drawn at most once per usage.
     if workspace_id and residual > 0:
         personal_quotas, personal_residual = await select_enrollment(
             tenant_id=tenant_id,
@@ -304,6 +314,7 @@ async def create_usage(
             enrollment_id=None,
             workspace_id=None,
             allow_trial=allow_trial,
+            exclude_ids={enrollment.uid for enrollment, *_ in enrollment_quotas},
         )
         enrollment_quotas.extend(personal_quotas)
         residual = personal_residual
@@ -369,3 +380,43 @@ async def create_usage(
         consumptions=consumptions,
     )
     return item
+
+
+async def record_usage(
+    *,
+    tenant_id: str,
+    user_id: str,
+    asset: str,
+    workspace_id: str | None = None,
+    **kwargs: object,
+) -> Usage:
+    """
+    Compute and save a usage while holding the leases for every coin it may
+    touch, so concurrent usages for the same coins run one after another and
+    each is fully deducted (see usage_lock).
+    """
+    keys = await usage_lock.keys_for(tenant_id, user_id, workspace_id, asset)
+    for _ in range(5):  # enrollments appearing on every try is not normal
+        async with usage_lock.hold(keys):
+            # An enrollment created after the keys were read would not be
+            # covered; read again under the leases and widen if needed.
+            current = await usage_lock.keys_for(
+                tenant_id, user_id, workspace_id, asset
+            )
+            if current <= keys:
+                item = await create_usage(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    asset=asset,
+                    workspace_id=workspace_id,
+                    **kwargs,
+                )
+                if item.id is None:  # an idempotent replay is already saved
+                    await item.save()
+                return item
+        keys |= current
+    raise BaseHTTPException(
+        status_code=503,
+        error_code="usage_busy",
+        message="The coins for this usage keep changing; retry",
+    )
