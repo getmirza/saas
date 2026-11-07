@@ -325,7 +325,9 @@ async def test_paying_an_invoice_pays_its_own_debt_first(tenant: str) -> None:
     await issue_monthly_invoices(
         reference=now + timedelta(days=35), tenant_id=tenant, force=True
     )
-    newest = await Invoice.find_one({"tenant_id": tenant, "coin_amount": Decimal("1.5")})
+    newest = await Invoice.find_one({
+        "tenant_id": tenant, "coin_amount": Decimal("1.5")
+    })
 
     # When: the user pays invoice Y.
     settled = await settle_borrowed_debt(
@@ -355,8 +357,8 @@ async def test_debt_that_reads_zero_at_issue_goes_on_the_next_invoice(
     now = datetime.now()
     # Given: a borrowed debt saved but its usage not yet saved (reads 0),
     # next to a normal debt of 2, when the monthly run happens.
-    in_flight = await borrow_enrollment(tenant, user_id, "coin", Decimal("3"))
     await _borrow(tenant, user_id, "2")
+    in_flight = await borrow_enrollment(tenant, user_id, "coin", Decimal("3"))
     await issue_monthly_invoices(reference=now, tenant_id=tenant, force=True)
 
     # When: the usage lands, and next month's run happens.
