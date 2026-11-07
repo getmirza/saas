@@ -296,3 +296,106 @@ async def test_overdue_snapshot_offers_nothing_even_with_coins_left(
             tenant_id=tenant, user_id=user_id, asset="coin", amount=Decimal("1")
         )
     assert getattr(refused.value, "error_code", None) == "overdue_debt"
+
+
+# Review findings ----------------------------------------------------------
+
+
+async def _borrow(tenant_id: str, user_id: str, amount: str) -> str:
+    usage = await create_usage(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        asset="coin",
+        amount=Decimal(amount),
+        borrow=True,
+    )
+    await usage.save()
+    return usage.consumptions[0].enrollment_id
+
+
+async def test_paying_an_invoice_pays_its_own_debt_first(tenant: str) -> None:
+    from apps.billing.settlement import settle_borrowed_debt
+
+    # Given: debt 2.5 on invoice X, then debt 1.5 on invoice Y.
+    user_id = f"user-{uuid4()}"
+    now = datetime.now()
+    old_debt = await _borrow(tenant, user_id, "2.5")
+    await issue_monthly_invoices(reference=now, tenant_id=tenant, force=True)
+    new_debt = await _borrow(tenant, user_id, "1.5")
+    await issue_monthly_invoices(
+        reference=now + timedelta(days=35), tenant_id=tenant, force=True
+    )
+    newest = await Invoice.find_one({"tenant_id": tenant, "coin_amount": Decimal("1.5")})
+
+    # When: the user pays invoice Y.
+    settled = await settle_borrowed_debt(
+        tenant_id=tenant,
+        user_id=user_id,
+        asset="coin",
+        amount=Decimal("1.5"),
+        invoice_id=newest.uid,
+    )
+
+    # Then: Y's debt is paid and X's debt is untouched.
+    assert settled == Decimal("1.5")
+    assert (await Enrollment.get_by_uid(new_debt)).paid_at not in (None, False)
+    assert (await Enrollment.get_by_uid(old_debt)).paid_at in (None, False)
+    assert await outstanding_debt(
+        tenant_id=tenant, user_id=user_id, asset="coin"
+    ) == Decimal("2.5")
+
+
+async def test_debt_that_reads_zero_at_issue_goes_on_the_next_invoice(
+    tenant: str,
+) -> None:
+    from apps.enrollment.services import borrow_enrollment
+    from apps.usage.schemas import UsageConsumption
+
+    user_id = f"user-{uuid4()}"
+    now = datetime.now()
+    # Given: a borrowed debt saved but its usage not yet saved (reads 0),
+    # next to a normal debt of 2, when the monthly run happens.
+    in_flight = await borrow_enrollment(tenant, user_id, "coin", Decimal("3"))
+    await _borrow(tenant, user_id, "2")
+    await issue_monthly_invoices(reference=now, tenant_id=tenant, force=True)
+
+    # When: the usage lands, and next month's run happens.
+    await Usage(
+        tenant_id=tenant,
+        user_id=user_id,
+        asset="coin",
+        amount=Decimal("3"),
+        consumptions=[
+            UsageConsumption(
+                enrollment_id=in_flight.uid, amount=Decimal("3"), leftover_bundles=[]
+            )
+        ],
+    ).save()
+    await issue_monthly_invoices(
+        reference=now + timedelta(days=35), tenant_id=tenant, force=True
+    )
+
+    # Then: every coin of debt is on exactly one invoice.
+    invoices = await Invoice.find({"tenant_id": tenant}).sort("created_at").to_list()
+    assert [i.coin_amount for i in invoices] == [Decimal("2"), Decimal("3")]
+
+
+async def test_settlement_waits_for_a_usage_in_flight(tenant: str) -> None:
+    from apps.billing.settlement import settle_borrowed_debt
+    from apps.usage import usage_lock
+
+    user_id = f"user-{uuid4()}"
+    await _borrow(tenant, user_id, "3")
+
+    # Given: a usage for this user holds its lease.
+    async with usage_lock.hold({f"{tenant}:user:{user_id}"}):
+        settling = asyncio.create_task(
+            settle_borrowed_debt(
+                tenant_id=tenant, user_id=user_id, asset="coin", amount=Decimal("3")
+            )
+        )
+        await asyncio.sleep(0.2)
+        # Then: the settlement has not read the debt yet.
+        assert not settling.done()
+
+    assert await settling == Decimal("3")

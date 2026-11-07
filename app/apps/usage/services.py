@@ -396,7 +396,7 @@ async def record_usage(
     each is fully deducted (see usage_lock).
     """
     keys = await usage_lock.keys_for(tenant_id, user_id, workspace_id, asset)
-    while True:
+    for _ in range(5):  # enrollments appearing on every try is not normal
         async with usage_lock.hold(keys):
             # An enrollment created after the keys were read would not be
             # covered; read again under the leases and widen if needed.
@@ -415,3 +415,8 @@ async def record_usage(
                     await item.save()
                 return item
         keys |= current
+    raise BaseHTTPException(
+        status_code=503,
+        error_code="usage_busy",
+        message="The coins for this usage keep changing; retry",
+    )

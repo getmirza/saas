@@ -110,7 +110,18 @@ async def _attach_untagged_debt(scope: _DebtScope, latest_open: Invoice) -> None
     its due date to the invoice's. So unpaid debt created before the latest
     open invoice is on that invoice. The same rule heals a run that stopped
     between saving its invoice and tagging the debt.
+
+    An invoice that already has tagged debt was issued under tagging, so any
+    untagged debt is not on it (e.g. it read as 0 at issue time); that debt
+    stays untagged and goes on the next invoice.
     """
+    tagged = await Enrollment.find_one({
+        "tenant_id": scope.tenant_id,
+        "acquisition_type": AcquisitionType.borrowed,
+        "invoice_id": latest_open.uid,
+    })
+    if tagged is not None:
+        return
     await Enrollment.find({
         **_scope_query(scope),
         "invoice_id": None,
