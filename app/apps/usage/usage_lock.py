@@ -10,7 +10,8 @@ How: before a usage is computed, it takes one lease per key it may touch
 sorted order so two usages never wait on each other in a circle. Leases live
 in the ``usage_locks`` collection, expire on their own after
 ``USAGE_LOCK_LEASE_SECONDS`` (a crashed holder never blocks for long), and a
-waiter gives up after ``USAGE_LOCK_WAIT_SECONDS`` with a retryable 503.
+waiter gives up after ``USAGE_LOCK_WAIT_SECONDS`` with a retryable 503. The wait
+is longer than the lease, so a dead holder never makes a waiter fail.
 
 MongoDB is the only store used, so this works whether or not Redis is up.
 """
@@ -32,8 +33,8 @@ from apps.enrollment.models import Enrollment
 logger = logging.getLogger(__name__)
 
 COLLECTION = "usage_locks"
-LEASE = timedelta(seconds=float(os.getenv("USAGE_LOCK_LEASE_SECONDS", "30")))
-WAIT_SECONDS = float(os.getenv("USAGE_LOCK_WAIT_SECONDS", "10"))
+LEASE = timedelta(seconds=float(os.getenv("USAGE_LOCK_LEASE_SECONDS", "15")))
+WAIT_SECONDS = float(os.getenv("USAGE_LOCK_WAIT_SECONDS", "20"))
 
 
 def _collection() -> object:
