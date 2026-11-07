@@ -7,7 +7,7 @@ import pytz
 from persiantools.jdatetime import JalaliDateTime
 
 from apps.config.models import Configuration
-from apps.enrollment.billing_snapshot import outstanding_debt
+from apps.enrollment.billing_snapshot import debt_by_enrollment
 from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import AcquisitionType
 
@@ -81,9 +81,49 @@ async def _debt_scopes(tenant_id: str | None) -> list[_DebtScope]:
     return list(scopes.values())
 
 
-async def _align_due_dates(scope: _DebtScope, due_date: datetime) -> None:
-    await Enrollment.find(_scope_query(scope)).update_many(
-        {"$set": {"due_date": due_date}}
+def _invoice_scope_query(scope: _DebtScope) -> dict[str, object]:
+    return {
+        "tenant_id": scope.tenant_id,
+        "user_id": scope.user_id,
+        "workspace_id": scope.workspace_id,
+        "asset": "coin",
+        "is_deleted": False,
+    }
+
+
+async def _open_invoices(scope: _DebtScope) -> list[Invoice]:
+    return (
+        await Invoice.find({
+            **_invoice_scope_query(scope),
+            "status": InvoiceStatus.pending,
+        })
+        .sort([("created_at", -1)])
+        .to_list()
+    )
+
+
+async def _attach_untagged_debt(scope: _DebtScope, latest_open: Invoice) -> None:
+    """
+    Link debt that predates invoice tagging to the open invoice it is on.
+
+    Before tagging, every run billed all unpaid debt of the scope and moved
+    its due date to the invoice's. So unpaid debt created before the latest
+    open invoice is on that invoice. The same rule heals a run that stopped
+    between saving its invoice and tagging the debt.
+    """
+    await Enrollment.find({
+        **_scope_query(scope),
+        "invoice_id": None,
+        "created_at": {"$lte": latest_open.created_at},
+    }).update_many({"$set": {"invoice_id": latest_open.uid}})
+
+
+async def _bill_debt(
+    enrollment_ids: list[str], invoice_id: str, due_date: datetime
+) -> None:
+    """Tag the newly billed debt with its invoice and that invoice's due date."""
+    await Enrollment.find({"uid": {"$in": enrollment_ids}}).update_many(
+        {"$set": {"invoice_id": invoice_id, "due_date": due_date}}
     )
 
 
@@ -101,24 +141,30 @@ async def issue_monthly_invoices(
 
     configurations: dict[str, Configuration | None] = {}
     for scope in await _debt_scopes(tenant_id):
-        business_key = {
-            "tenant_id": scope.tenant_id,
-            "user_id": scope.user_id,
-            "workspace_id": scope.workspace_id,
-            "period_jalali": period,
-            "asset": "coin",
-            "is_deleted": False,
-        }
+        open_invoices = await _open_invoices(scope)
+        if open_invoices:
+            await _attach_untagged_debt(scope, open_invoices[0])
+
+        business_key = {**_invoice_scope_query(scope), "period_jalali": period}
         if await Invoice.find_one(business_key) is not None:
             result["skipped"] += 1
             continue
 
-        debt = await outstanding_debt(
-            tenant_id=scope.tenant_id,
-            user_id=None if scope.workspace_id else scope.user_id,
-            workspace_id=scope.workspace_id,
-            asset="coin",
-        )
+        # A debt on an open invoice is never billed again. Debt tagged with an
+        # invoice that is no longer open but is still unpaid is billed anew,
+        # so it never stays overdue without an invoice to pay.
+        open_ids = {invoice.uid for invoice in open_invoices}
+        unbilled = [
+            (enrollment, debt)
+            for enrollment, debt in await debt_by_enrollment(
+                tenant_id=scope.tenant_id,
+                user_id=None if scope.workspace_id else scope.user_id,
+                workspace_id=scope.workspace_id,
+                asset="coin",
+            )
+            if debt > 0 and enrollment.invoice_id not in open_ids
+        ]
+        debt = sum((debt for _, debt in unbilled), Decimal(0))
         if debt <= 0:
             result["skipped"] += 1
             continue
@@ -139,7 +185,7 @@ async def issue_monthly_invoices(
             else DEFAULT_INVOICE_DUE_DAYS
         )
         due_date = (issue_time + timedelta(days=due_days)).replace(tzinfo=None)
-        await Invoice(
+        invoice = await Invoice(
             tenant_id=scope.tenant_id,
             user_id=scope.user_id,
             workspace_id=scope.workspace_id,
@@ -148,7 +194,9 @@ async def issue_monthly_invoices(
             irr_amount=(debt * rate).quantize(Decimal("1")),
             due_date=due_date,
         ).save()
-        await _align_due_dates(scope, due_date)
+        await _bill_debt(
+            [enrollment.uid for enrollment, _ in unbilled], invoice.uid, due_date
+        )
         result["issued"] += 1
     return result
 

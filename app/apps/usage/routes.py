@@ -11,10 +11,11 @@ from apps.config.models import Configuration
 from apps.enrollment.models import Enrollment
 from utils.access import own_ids, require_own_or_scope, require_scope
 
+from . import usage_lock
 from .actor import usage_actor
 from .models import Usage
 from .schemas import UsageConsumption, UsageCreateSchema, UsageSchema
-from .services import create_usage
+from .services import record_usage
 
 
 class UsageRouter(usso_routes.AbstractTenantUSSORouter):
@@ -154,7 +155,7 @@ class UsageRouter(usso_routes.AbstractTenantUSSORouter):
         postpaid = await Configuration.is_postpaid(user.tenant_id)
         variant = data.variant or None
 
-        item = await create_usage(
+        item = await record_usage(
             tenant_id=user.tenant_id,
             user_id=user_id,
             asset=data.asset,
@@ -168,7 +169,6 @@ class UsageRouter(usso_routes.AbstractTenantUSSORouter):
             actor_type=actor_type,
             actor_id=actor_id,
         )
-        await item.save()
         return item
 
     def _require_cancel_permission(self, user: UserData, item: Usage) -> None:
@@ -229,6 +229,22 @@ class UsageRouter(usso_routes.AbstractTenantUSSORouter):
         # click, concurrent partner) returns it instead of crediting again. The
         # unique (tenant_id, idempotency_key) index also settles races.
         cancel_key = f"cancel:{item.uid}"
+        # A refund rewrites leftovers too, so it waits for usages on the same
+        # coins (and they for it) instead of racing them.
+        lock_keys = {f"{user.tenant_id}:user:{item.user_id}"} | {
+            f"{user.tenant_id}:enrollment:{c.enrollment_id}"
+            for c in item.consumptions
+        }
+        async with usage_lock.hold(lock_keys):
+            return await self._reverse(user, item, cancel_key, cancelled_by)
+
+    @staticmethod
+    async def _reverse(
+        user: UserData,
+        item: Usage,
+        cancel_key: str,
+        cancelled_by: tuple[str, str],
+    ) -> Usage:
         existing = await Usage.find_one({
             "tenant_id": user.tenant_id,
             "idempotency_key": cancel_key,

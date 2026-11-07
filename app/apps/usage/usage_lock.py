@@ -1,0 +1,115 @@
+"""
+Short MongoDB leases that serialise usages touching the same coins.
+
+Why: an enrollment's leftover is "the leftover stored on its latest usage".
+Two usages computed at the same time both read the same leftover, and the
+later write wins, so one draw is forgotten (docs/finance/saas.md R3).
+
+How: before a usage is computed, it takes one lease per key it may touch
+(the user, the workspace, and every active enrollment it can draw from), in
+sorted order so two usages never wait on each other in a circle. Leases live
+in the ``usage_locks`` collection, expire on their own after
+``USAGE_LOCK_LEASE_SECONDS`` (a crashed holder never blocks for long), and a
+waiter gives up after ``USAGE_LOCK_WAIT_SECONDS`` with a retryable 503.
+
+MongoDB is the only store used, so this works whether or not Redis is up.
+"""
+
+import asyncio
+import logging
+import os
+import time
+from collections.abc import AsyncIterator, Iterable
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
+
+from fastapi_mongo_base.core.exceptions import BaseHTTPException
+from pymongo.errors import DuplicateKeyError
+
+from apps.enrollment.models import Enrollment
+
+logger = logging.getLogger(__name__)
+
+COLLECTION = "usage_locks"
+LEASE = timedelta(seconds=float(os.getenv("USAGE_LOCK_LEASE_SECONDS", "30")))
+WAIT_SECONDS = float(os.getenv("USAGE_LOCK_WAIT_SECONDS", "10"))
+
+
+def _collection() -> object:
+    return Enrollment.get_pymongo_collection().database[COLLECTION]
+
+
+def _now() -> datetime:
+    # Naive UTC: what MongoDB hands back, so comparisons stay like for like.
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+async def _try_acquire(key: str, token: str) -> bool:
+    now = _now()
+    lease = {"token": token, "expires_at": now + LEASE}
+    try:
+        await _collection().insert_one({"_id": key, **lease})
+    except DuplicateKeyError:
+        # Taken. Only an expired lease (its holder died) may be taken over.
+        taken = await _collection().find_one_and_update(
+            {"_id": key, "expires_at": {"$lt": now}}, {"$set": lease}
+        )
+        if taken is not None:
+            logger.warning("usage lock %s taken over after its lease expired", key)
+        return taken is not None
+    return True
+
+
+@asynccontextmanager
+async def hold(keys: Iterable[str]) -> AsyncIterator[None]:
+    """Hold every lease in ``keys`` for the duration of the block."""
+    token = uuid4().hex
+    held: list[str] = []
+    deadline = time.monotonic() + WAIT_SECONDS
+    try:
+        for key in sorted(set(keys)):
+            delay = 0.01
+            while not await _try_acquire(key, token):
+                if time.monotonic() >= deadline:
+                    logger.warning(
+                        "usage lock wait timed out",
+                        extra={"lock_key": key, "wait_seconds": WAIT_SECONDS},
+                    )
+                    raise BaseHTTPException(
+                        status_code=503,
+                        error_code="usage_busy",
+                        message="Another usage for the same coins is in progress; retry",
+                    )
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 0.2)
+            held.append(key)
+        yield
+    finally:
+        if held:
+            await _collection().delete_many({"_id": {"$in": held}, "token": token})
+
+
+async def keys_for(
+    tenant_id: str, user_id: str, workspace_id: str | None, asset: str
+) -> set[str]:
+    """
+    Every key a usage for this user/workspace may touch.
+
+    A usage draws from the workspace pool and then from anything owned by the
+    user (create_usage), so both scopes and every active enrollment in them
+    are covered. Enrollment keys catch two scopes sharing one enrollment, e.g.
+    a team pack bought by one member and used by another.
+    """
+    keys = {f"{tenant_id}:user:{user_id}"}
+    scopes: list[dict[str, str]] = [{"user_id": user_id}]
+    if workspace_id:
+        keys.add(f"{tenant_id}:workspace:{workspace_id}")
+        scopes.append({"workspace_id": workspace_id})
+    for scope in scopes:
+        query = Enrollment.get_active_enrollments_base_query(
+            tenant_id=tenant_id, asset=asset, **scope
+        )
+        for enrollment in await Enrollment.find(query).to_list():
+            keys.add(f"{tenant_id}:enrollment:{enrollment.uid}")
+    return keys

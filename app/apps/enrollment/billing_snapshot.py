@@ -91,6 +91,25 @@ async def outstanding_debt(
     variant: str | None = None,
 ) -> Decimal:
     """Unsettled consumption on borrowed enrollments."""
+    debts = await debt_by_enrollment(
+        tenant_id=tenant_id,
+        asset=asset,
+        user_id=user_id,
+        workspace_id=workspace_id,
+        variant=variant,
+    )
+    return sum((debt for _, debt in debts), Decimal(0))
+
+
+async def debt_by_enrollment(
+    *,
+    tenant_id: str,
+    asset: str,
+    user_id: str | None = None,
+    workspace_id: str | None = None,
+    variant: str | None = None,
+) -> list[tuple[Enrollment, Decimal]]:
+    """Each unpaid borrowed enrollment in scope with its unsettled debt."""
     scope: dict[str, object] = {"tenant_id": tenant_id, "is_deleted": False}
     if workspace_id:
         scope["workspace_id"] = workspace_id
@@ -110,12 +129,15 @@ async def outstanding_debt(
         variant,
     )
     leftovers = await Enrollment.get_leftover_bundles_map(enrollments)
-    debt = Decimal(0)
-    for enrollment in enrollments:
-        debt += await enrollment_debt(
-            enrollment, asset=asset, leftover_bundles=leftovers[enrollment.uid]
+    return [
+        (
+            enrollment,
+            await enrollment_debt(
+                enrollment, asset=asset, leftover_bundles=leftovers[enrollment.uid]
+            ),
         )
-    return debt
+        for enrollment in enrollments
+    ]
 
 
 async def build_billing_snapshot(
@@ -172,7 +194,9 @@ async def build_billing_snapshot(
             ),
         )
         remaining_headroom = max(Decimal(0), credit_limit - debt)
-        available = leftover + (Decimal(0) if has_overdue else remaining_headroom)
+        # create_usage refuses every usage while debt is overdue, so nothing
+        # is available: a caller's pre-check must refuse the job up front.
+        available = Decimal(0) if has_overdue else leftover + remaining_headroom
         consumed_unpaid = debt
     else:
         credit_limit = Decimal(0)

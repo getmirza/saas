@@ -173,7 +173,7 @@ async def test_concurrent_usages_are_both_deducted(
     )
 
     # Then: both succeed and 7 coins in total left the pack.
-    assert [r.status_code for r in responses] == [200, 200], [
+    assert [r.status_code for r in responses] == [201, 201], [
         r.text for r in responses
     ]
     assert await _leftover(pack) == Decimal("3")
@@ -206,7 +206,7 @@ async def test_concurrent_borrows_are_both_recorded_as_debt(
     ))
 
     # Then: 2 came from the pack and 5 became debt; nothing was free.
-    assert [r.status_code for r in responses] == [200, 200]
+    assert [r.status_code for r in responses] == [201, 201]
     debt = await outstanding_debt(tenant_id=tenant, user_id=user_id, asset="coin")
     assert debt == Decimal("5")
 

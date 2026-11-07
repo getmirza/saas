@@ -129,8 +129,11 @@ async def test_fuzz_postpaid_consume_never_exceeds_available(
             assert after.leftover >= 0
             assert after.outstanding_debt >= 0
             assert after.remaining_headroom >= 0
-            assert after.available == after.leftover + (
-                Decimal(0) if after.overdue else after.remaining_headroom
+            # Overdue blocks every usage, so nothing is available then.
+            assert after.available == (
+                Decimal(0)
+                if after.overdue
+                else after.leftover + after.remaining_headroom
             )
             # spent from leftover first, then debt
             from_leftover = min(spend, before.leftover)
