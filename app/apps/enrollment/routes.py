@@ -13,6 +13,7 @@ from apps.billing import PaymentRecord  # ruff: ignore[unused-import] — regist
 from apps.billing.enrollment_side_effects import apply_enrollment_side_effects
 from server.config import Settings
 from utils.access import require_own_or_scope, require_scope
+from utils.not_found import NotFoundIs404Mixin
 
 from .billing_scope import resolve_billing_scope
 from .billing_snapshot import build_billing_snapshot
@@ -160,7 +161,7 @@ def _check_idempotent_replay(existing: Enrollment, requested: Enrollment) -> Non
         )
 
 
-class EnrollmentRouter(usso_routes.AbstractTenantUSSORouter):
+class EnrollmentRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
     model = Enrollment
     schema = EnrollmentDetailSchema
 

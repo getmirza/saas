@@ -10,6 +10,7 @@ from usso import UserData
 from apps.config.models import Configuration
 from apps.enrollment.models import Enrollment
 from utils.access import own_ids, require_own_or_scope, require_scope
+from utils.not_found import NotFoundIs404Mixin
 
 from . import usage_lock
 from .actor import usage_actor
@@ -18,7 +19,7 @@ from .schemas import UsageConsumption, UsageCreateSchema, UsageSchema
 from .services import record_usage
 
 
-class UsageRouter(usso_routes.AbstractTenantUSSORouter):
+class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
     """
     Router for handling usage-related operations.
 
@@ -232,8 +233,7 @@ class UsageRouter(usso_routes.AbstractTenantUSSORouter):
         # A refund rewrites leftovers too, so it waits for usages on the same
         # coins (and they for it) instead of racing them.
         lock_keys = {f"{user.tenant_id}:user:{item.user_id}"} | {
-            f"{user.tenant_id}:enrollment:{c.enrollment_id}"
-            for c in item.consumptions
+            f"{user.tenant_id}:enrollment:{c.enrollment_id}" for c in item.consumptions
         }
         async with usage_lock.hold(lock_keys):
             return await self._reverse(user, item, cancel_key, cancelled_by)

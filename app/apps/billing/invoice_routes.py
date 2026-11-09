@@ -5,6 +5,7 @@ from fastapi_mongo_base.utils import usso_routes
 
 from server.config import Settings
 from utils.access import has_scope, require_scope
+from utils.not_found import NotFoundIs404Mixin
 
 from .invoice_models import Invoice
 from .invoice_schemas import (
@@ -15,7 +16,7 @@ from .invoice_schemas import (
 from .invoice_services import issue_monthly_invoices
 
 
-class InvoiceRouter(usso_routes.AbstractTenantUSSORouter):
+class InvoiceRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
     model = Invoice
     schema = InvoiceResponseSchema
 
