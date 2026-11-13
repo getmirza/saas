@@ -34,6 +34,7 @@ from decimal import Decimal
 
 from pymongo.errors import DuplicateKeyError
 
+from apps.enrollment.billing_scope import resolve_billing_scope
 from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import AcquisitionType, Bundle
 from apps.enrollment.variant_matching import enrollment_matches_consumption
@@ -65,7 +66,15 @@ def give_back(
         else Decimal(0)
     )
     current = sum((b.quota for b in leftover if b.asset == asset), Decimal(0))
-    given = min(amount, max(Decimal(0), granted - settled - current))
+    # Only a credit entry has a cap (granted minus what the user paid). A pack
+    # may hold more than it was granted (a refund redirected from an expired
+    # pack adds to it), so a cap there would turn real coins into "paid" ones.
+    room = (
+        max(Decimal(0), granted - settled - current)
+        if _is_credit(enrollment)
+        else amount
+    )
+    given = min(amount, room)
     if given > 0:
         for bundle in leftover:
             if bundle.asset == asset:
@@ -90,11 +99,19 @@ def refund_entry(
     ``{"amount", "reason"[, "invoice_id"]}``.
     """
     if _is_credit(enrollment) and enrollment.invoice_id and not enrollment.paid_at:
-        kept = {"amount": str(amount), "reason": INVOICED}
-        return [b.model_copy() for b in leftover], {
-            **kept,
-            "invoice_id": enrollment.invoice_id,
-        }
+        # Split first: the paid part is the user's money (wallet); only the
+        # unpaid part sits on the issued invoice and is flagged.
+        _, paid = give_back(leftover, enrollment, asset, amount)
+        unpaid = amount - paid
+        if unpaid > 0:
+            kept = {
+                "amount": str(unpaid),
+                "reason": INVOICED,
+                "invoice_id": enrollment.invoice_id,
+            }
+            if paid > 0:
+                kept["wallet_amount"] = str(paid)
+            return [b.model_copy() for b in leftover], kept
     new_leftover, unreturned = give_back(leftover, enrollment, asset, amount)
     if unreturned > 0:
         return new_leftover, {"amount": str(unreturned), "reason": PAID}
@@ -144,6 +161,21 @@ def add_to_pack(
     return [*leftover, shape.model_copy(update={"quota": amount})]
 
 
+def billing_owner(
+    user_id: str, workspace_id: str | None
+) -> tuple[str | None, str | None]:
+    """
+    Who pays for / owns an enrollment: ``(user, None)`` or ``(None, team)``.
+
+    The one shared rule (``resolve_billing_scope``, also used by PR #12): no
+    workspace, an empty one, or a workspace equal to the user's own id is
+    personal; any other workspace id is a team.
+    """
+    return resolve_billing_scope(
+        authenticated_user_id=user_id, user_id=user_id, workspace_id=workspace_id
+    )
+
+
 async def find_active_pack(
     *,
     tenant_id: str,
@@ -162,10 +194,8 @@ async def find_active_pack(
     expiring soonest wins; a pack that never expires comes last; equal expiry
     is broken by the pack id, so the choice is always the same.
     """
-    if owner_workspace_id:
-        scope = {"workspace_id": owner_workspace_id}
-    else:
-        scope = {"user_id": owner_user_id}
+    owner = billing_owner(owner_user_id, owner_workspace_id)
+    scope = {"workspace_id": owner[1]} if owner[1] else {"user_id": owner[0]}
     query = Enrollment.get_active_enrollments_base_query(
         tenant_id=tenant_id, asset=asset, **scope
     )
@@ -174,11 +204,7 @@ async def find_active_pack(
         pack
         for pack in await Enrollment.find(query).to_list()
         if pack.uid not in exclude
-        and (
-            pack.workspace_id == owner_workspace_id
-            if owner_workspace_id
-            else not pack.workspace_id
-        )
+        and billing_owner(pack.user_id, pack.workspace_id) == owner
         and not (pack.meta_data and pack.meta_data.get("settlement_only"))
         and enrollment_matches_consumption(pack.variant, variant)
     ]
@@ -368,21 +394,34 @@ async def _redirect_expired(
     return True
 
 
-async def _hand_over(
-    item: Usage, entry: Enrollment, kept: dict[str, str], key: str
-) -> dict[str, str]:
-    """Rule 2: the paid coins go to the wallet. (Invoiced ones are flagged.)"""
-    wallet = await grant_wallet_coins(
+async def _plan_wallet(
+    item: Usage, entry: Enrollment, amount: Decimal, key: str
+) -> str | None:
+    """
+    Rule 2: make the wallet of this refund hold exactly ``amount``.
+
+    The wallet of an earlier attempt is reused (or topped up) by its key. A
+    wallet that exists although the plan now has none, or a larger one, means
+    the allocation changed under us: fail loudly instead of creating value twice.
+    """
+    wallet_key = f"refund-paid:{key}"
+    if amount <= 0:
+        if await _wallet_group(item.tenant_id, wallet_key):
+            raise RefundConflictError(
+                f"{wallet_key} has a wallet pack but the refund plan has none"
+            )
+        return None
+    packs = await grant_wallet_coins(
         tenant_id=item.tenant_id,
         user_id=item.user_id,
         workspace_id=item.workspace_id,
         asset=item.asset,
-        amount=Decimal(kept["amount"]),
+        amount=amount,
         variant=entry.variant,
-        key=f"refund-paid:{key}",
+        key=wallet_key,
         meta_data={"charge": item.uid, "entry": entry.uid},
     )
-    return kept | {"given_as": "wallet", "wallet_entry_id": wallet[0].uid}
+    return packs[0].uid
 
 
 async def _build(
@@ -394,17 +433,21 @@ async def _build(
         entry = entries.get(consumption.enrollment_id)
         if not entry:
             continue
+        key = f"{cancel_key}:{entry.uid}"
         if is_expired(entry, now) and await _redirect_expired(
             plan, item, entry, consumption.amount, allow=allow
         ):
+            await _plan_wallet(item, entry, Decimal(0), key)
             continue
         leftover, kept = refund_entry(
             await plan.leftover_of(entry), entry, item.asset, consumption.amount
         )
+        wallet_amount = Decimal(0)
         if kept and kept["reason"] == INVOICED:
             # Not credited here: recorded with the invoice, flagged, warned.
             kept["manual_credit_needed"] = "true"
             plan.manual_credit = True
+            wallet_amount = Decimal(kept.get("wallet_amount", "0"))
             warn_manual_credit(
                 usage_id=item.uid,
                 entry_id=entry.uid,
@@ -412,7 +455,11 @@ async def _build(
                 amount=Decimal(kept["amount"]),
             )
         elif kept:
-            kept = await _hand_over(item, entry, kept, f"{cancel_key}:{entry.uid}")
+            wallet_amount = Decimal(kept["amount"])
+            kept["given_as"] = "wallet"
+        wallet_id = await _plan_wallet(item, entry, wallet_amount, key)
+        if kept and wallet_id:
+            kept["wallet_entry_id"] = wallet_id
         if kept:
             plan.not_given_back[entry.uid] = kept
         await close_credit_entry(entry)
