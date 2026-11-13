@@ -403,26 +403,32 @@ class ReversalPlan:
     def contract(self) -> dict:
         """
         The stable cancel contract, version 1, stored on the reversal so a
-        replay returns the same numbers.
+        replay returns the same numbers. The three amounts add up to the refund.
 
-        ``returned_coins``: value actually restored in USABLE form (debt
-        cleared + wallet pack + coins redirected to an active pack).
-        ``manual_credit_coins``: the invoiced part still owed to the user.
-        ``usable``: false when coins were only written to an expired, inactive
-        or deleted pack (the fallback), so they cannot be spent.
-        ``outcome``: ``restored``, ``partial`` (some returned, some owed),
-        ``manual_credit`` (all owed) or ``unusable_fallback``.
+        ``returned_coins``: ONLY the spendable value restored (debt cleared +
+        wallet pack + coins redirected to an active pack); never counts
+        ``unusable_coins``. ``manual_credit_coins``: the invoiced part still
+        owed to the user. ``unusable_coins``: coins written only to an expired,
+        inactive or deleted pack (the fallback): they cannot be spent.
+        ``usable``: ``unusable_coins`` is zero.
+        ``outcome``: ``partial`` (something spendable returned AND something
+        owed or unusable), ``manual_credit`` (nothing returned, a part owed),
+        ``unusable_fallback`` (nothing returned, only unusable coins),
+        ``restored`` (everything returned and spendable).
         """
-        if self.unusable > 0:
-            outcome = "unusable_fallback"
+        if self.returned > 0 and (self.unusable > 0 or self.manual > 0):
+            outcome = "partial"
         elif self.manual > 0:
-            outcome = "partial" if self.returned > 0 else "manual_credit"
+            outcome = "manual_credit"
+        elif self.unusable > 0:
+            outcome = "unusable_fallback"
         else:
             outcome = "restored"
         return {
             "refund_contract": 1,
             "returned_coins": decimal_string(self.returned),
             "manual_credit_coins": decimal_string(self.manual),
+            "unusable_coins": decimal_string(self.unusable),
             "usable": self.unusable <= 0,
             "outcome": outcome,
         }

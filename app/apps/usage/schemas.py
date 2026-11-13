@@ -94,6 +94,7 @@ class UsageCancelResponse(UsageSchema):
     refund_contract: int | None = None
     returned_coins: str | None = None
     manual_credit_coins: str | None = None
+    unusable_coins: str | None = None
     usable: bool | None = None
     outcome: str | None = None
     replay_of: str | None = None
