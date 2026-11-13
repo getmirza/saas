@@ -94,6 +94,7 @@ from .refunds import (
     add_to_pack,
     allows_trial,
     billing_owner,
+    clear_cache_for,
     close_credit_entry,
     find_active_pack,
     give_back,
@@ -274,7 +275,15 @@ async def _settled_by(entry: Enrollment, asset: str) -> str:
         return "zero_debt"
     owner_user, owner_ws = billing_owner(entry.user_id, entry.workspace_id)
     scope: dict = {"tenant_id": entry.tenant_id, "is_deleted": False}
-    scope |= {"workspace_id": owner_ws} if owner_ws else {"user_id": owner_user}
+    if owner_ws:
+        scope["workspace_id"] = owner_ws
+    else:
+        # Personal evidence only: a team's gift or payment (the same user may
+        # belong to several teams) says nothing about a personal debt.
+        scope |= {
+            "user_id": owner_user,
+            "workspace_id": {"$in": [None, "", owner_user]},
+        }
     since = {"$gte": entry.created_at}
     gifts = await Enrollment.find({
         **scope,
@@ -306,6 +315,7 @@ def _decide_kind(
     corrected, unreturned = give_back(after, entry, asset, missing)
     row |= {
         "gives_back": str(missing - unreturned),
+        "restored": str(missing - unreturned),
         "leftover_after_repair": str(_quota(corrected, asset)),
         "_corrected": _bundles_json(corrected),
         "action": REPAIR,
@@ -398,7 +408,11 @@ async def _assess_credit(
     owner_part = settled_part - wallet_auto
     cleared = Decimal(0) if invoiced else unpaid
     manual = unpaid if invoiced else Decimal(0)
-    row |= {"debt_cleared": str(cleared), "wallet_auto": str(wallet_auto)}
+    row |= {
+        "debt_cleared": str(cleared),
+        "restored": str(cleared),
+        "wallet_auto": str(wallet_auto),
+    }
     if owner_part > 0:
         row |= {
             "wallet_owner_decision": str(owner_part),
@@ -689,13 +703,23 @@ async def _grant_wallet(
 
 
 async def _taken_from(tenant_id: str, pack_id: str, *, except_key: str) -> Decimal:
-    """Coins other items already moved off this dead pack."""
+    """
+    Coins other items already moved off this dead pack, from every item's move
+    ledger (``plan["moves"]``, append-only: a later hop never erases an earlier
+    one, so the accounting of the first source survives any number of hops).
+    """
     others = await RefundRepairItem.find({
         "tenant_id": tenant_id,
-        "plan.moved_from": pack_id,
+        "plan.moves.from": pack_id,
     }).to_list()
     return sum(
-        (Decimal(i.plan["moved_amount"]) for i in others if i.key != except_key),
+        (
+            Decimal(move["amount"])
+            for item in others
+            if item.key != except_key
+            for move in item.plan.get("moves", [])
+            if move["from"] == pack_id
+        ),
         Decimal(0),
     )
 
@@ -723,7 +747,6 @@ async def _reselect(
         remaining = _quota(await _leftover_db(holder), fresh.asset) - taken
         move = min(Decimal(plan.get("credited", "0")), remaining)
         plan["credit_amount"] = str(max(move, Decimal(0)))
-        plan |= {"moved_from": holder.uid, "moved_amount": plan["credit_amount"]}
     else:
         plan.pop("credit_amount", None)
     plan["attempt"] = plan.get("attempt", 0) + 1
@@ -749,6 +772,12 @@ async def _reselect(
             item.kind = ACTIVE_PACK
         plan["target"] = target.uid
         plan["usage_key"] = f"{item.key}:r{plan['attempt']}"
+        if written:
+            # Recorded in the ledger only now that a pack takes the coins.
+            plan["moves"] = [
+                *plan.get("moves", []),
+                {"from": holder.uid, "amount": plan["credit_amount"]},
+            ]
     elif written:
         # No pack to move the unspent rest to: it stays where it is (warned).
         plan |= {
@@ -770,6 +799,7 @@ async def _reselect(
             }
         elif sub["action"] == OK:
             plan["nothing_to_write"] = True
+            plan["already_restored"] = plan["missing"]
         else:
             plan["unresolved"] = sub.get("why", "owner_decision")
     item.plan = dict(plan)
