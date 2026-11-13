@@ -131,7 +131,7 @@ class Enrollment(EnrollmentSchema, TenantUserEntity):
         base_query = {
             "tenant_id": tenant_id,
             "is_deleted": is_deleted,
-            "start_at": {"$lt": now},
+            "start_at": {"$lte": now},
             "status": "active",
             "$and": [
                 {
