@@ -16,18 +16,15 @@ from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import AcquisitionType, Bundle
 
 from .invoice_models import Invoice
-from .invoice_schemas import (
-    ADJUSTMENTS_KEY,
-    COVERED_COINS_KEY,
-    COVERED_IDS_KEY,
-    MANUAL_CREDIT_ROWS_KEY,
-    InvoiceStatus,
-)
+from .invoice_schemas import COVERED_COINS_KEY, COVERED_IDS_KEY, InvoiceStatus
 
 TEHRAN: Final = pytz.timezone("Asia/Tehran")
 DEFAULT_COIN_UNIT_PRICE_IRR: Final = Decimal("1000")
 DEFAULT_INVOICE_DUE_DAYS: Final = 10
 logger = logging.getLogger(__name__)
+# The row lists live inside the invoice document (16 MiB in MongoDB). Above this
+# size they are not stored and the old attach rule is used for that invoice.
+MAX_ROW_LIST_BYTES: int = 8_000_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,9 +198,12 @@ def _covered_ids(invoice: Invoice) -> list[str] | None:
     return None if stored is None else list(stored)
 
 
-def _covered_coins(invoice: Invoice) -> dict[str, Decimal]:
-    stored = (invoice.meta_data or {}).get(COVERED_COINS_KEY) or {}
-    return {uid: Decimal(str(coins)) for uid, coins in stored.items()}
+def _covered_coins(invoice: Invoice, count: int) -> list[Decimal]:
+    """Coins per listed row, in the order of the ids; zero when not recorded."""
+    stored = (invoice.meta_data or {}).get(COVERED_COINS_KEY)
+    if not isinstance(stored, list) or len(stored) != count:
+        return [Decimal(0)] * count
+    return [Decimal(str(coins)) for coins in stored]
 
 
 async def _fresh_leftovers(rows: list[Enrollment]) -> dict[str, list[Bundle]]:
@@ -226,7 +226,9 @@ async def _fresh_leftovers(rows: list[Enrollment]) -> dict[str, list[Bundle]]:
     }
 
 
-async def _complete_interrupted_tagging(invoice: Invoice) -> None:
+async def _complete_interrupted_tagging(  # ruff: ignore[complex-structure] -- one pass keeps the row rules together
+    invoice: Invoice,
+) -> None:
     """
     Tag exactly the debt rows an open invoice was built from that still owe.
 
@@ -237,15 +239,16 @@ async def _complete_interrupted_tagging(invoice: Invoice) -> None:
     void, missing, or older paid invoice is the debt this invoice replaced, so
     it is taken over; one tagged with an open or newer paid invoice moved on.
 
-    A row that no longer owes (cancelled, refunded, paid, deleted) is not
-    tagged. Its coins are still in the invoice amount. The invoice is never
-    changed (it may be in a payment already); the coins are recorded for a
-    manual credit instead, see ``_flag_vanished_debt``.
+    A row that no longer owes (cancelled, refunded, paid, deleted) is simply
+    not tagged. Its coins stay in the invoice amount: the invoice is never
+    changed here (a payment may be in flight) and nothing is written into it.
+    Every run that meets such rows raises the alert, before any state change,
+    so that we credit the customer by hand. The only write is the tagging.
     """
     ids = _covered_ids(invoice)
     if not ids:
         return
-    coins = _covered_coins(invoice)
+    coins = dict(zip(ids, _covered_coins(invoice, len(ids)), strict=True))
     rows = {
         row.uid: row
         for row in await Enrollment.find({
@@ -289,26 +292,79 @@ async def _complete_interrupted_tagging(invoice: Invoice) -> None:
     ]
     leftovers = await _fresh_leftovers(candidates)
     take: list[Enrollment] = []
-    lost: dict[str, Decimal] = {}
+    not_owed: dict[str, int] = defaultdict(int)  # cause -> rows
+    not_owed_coins = Decimal(0)
+    over_debt = Decimal(0)
     for uid in ids:
         row = rows.get(uid)
-        issued = coins.get(uid, Decimal(0))
+        issued = coins[uid]
         if row is not None and row.invoice_id == invoice.uid:
             continue
-        debt = Decimal(0)
-        if row is not None and not row.is_deleted and not row.paid_at:
+        cause, debt = "no_debt", Decimal(0)
+        if row is None:
+            cause = "missing"
+        elif row.is_deleted:
+            cause = "deleted"
+        elif row.paid_at:
+            cause = "paid"
+        else:
             debt = await enrollment_debt(
                 row, asset="coin", leftover_bundles=leftovers[row.uid]
             )
-        if debt <= 0 or not takeable(row):
-            lost[uid] = issued
+            if debt > 0 and not takeable(row):
+                cause = "tagged_elsewhere"
+                debt = Decimal(0)
+        if debt <= 0:
+            not_owed[cause] += 1
+            not_owed_coins += issued
             continue
         take.append(row)
-        if issued > debt:
-            lost[uid] = issued - debt
+        over_debt += max(issued - debt, Decimal(0))
 
-    await _flag_vanished_debt(invoice, lost)
+    if not_owed or over_debt > 0:
+        _alert_rows_not_owed(invoice, not_owed, not_owed_coins, over_debt)
     await _tag_rows(invoice, take)
+
+
+def _alert_rows_not_owed(
+    invoice: Invoice,
+    causes: dict[str, int],
+    coins: Decimal,
+    over_debt: Decimal,
+) -> None:
+    """
+    Alert that an invoice holds coins of debt that no longer exists.
+
+    Operator step: search the logs, or the Sentry/Glitchtip issue, for
+    ``invoice.recovery.row_not_owed`` and credit the customer by hand. Ids of
+    the invoice and tenant, counts and coins only: no user content. There is
+    no metrics library in this service; alert rules read the log line.
+    """
+    rows = sum(causes.values())
+    detail = ",".join(f"{cause}:{n}" for cause, n in sorted(causes.items())) or "-"
+    logger.warning(
+        "invoice.recovery.row_not_owed invoice=%s tenant=%s rows=%d coins=%s "
+        "over_debt=%s causes=%s",
+        invoice.uid,
+        invoice.tenant_id,
+        rows,
+        coins,
+        over_debt,
+        detail,
+    )
+    try:
+        import sentry_sdk
+
+        with sentry_sdk.new_scope() as scope:
+            scope.set_tag("invoice", invoice.uid)
+            scope.set_tag("tenant", invoice.tenant_id)
+            scope.set_extra("rows", rows)
+            scope.set_extra("coins", str(coins))
+            scope.set_extra("over_debt", str(over_debt))
+            scope.fingerprint = ["invoice.recovery.row_not_owed", invoice.uid]
+            sentry_sdk.capture_message("invoice.recovery.row_not_owed", "warning")
+    except Exception:
+        logger.debug("sentry alert for row_not_owed failed", exc_info=True)
 
 
 async def _tag_rows(invoice: Invoice, rows: list[Enrollment]) -> None:
@@ -341,49 +397,6 @@ async def _tag_rows(invoice: Invoice, rows: list[Enrollment]) -> None:
         )
 
 
-async def _flag_vanished_debt(invoice: Invoice, lost: dict[str, Decimal]) -> None:
-    """
-    Record coins of vanished debt on the invoice for a manual credit.
-
-    One atomic partial update per row (its coins under ``manual_credit_rows``,
-    plus an audit entry), filtered on the row not being recorded yet: a rerun
-    never counts a row twice, and a payment arriving at the same time is never
-    overwritten (the whole invoice is never saved back). The customer pays the
-    invoice as issued; the flagged coins are credited by hand.
-    """
-    flagged = Decimal(0)
-    for row_uid, coins in lost.items():
-        if coins <= 0:
-            continue
-        marker = f"meta_data.{MANUAL_CREDIT_ROWS_KEY}.{row_uid}"
-        result = await Invoice.find_one({
-            "tenant_id": invoice.tenant_id,
-            "uid": invoice.uid,
-            marker: {"$exists": False},
-        }).update({
-            "$set": {marker: str(coins)},
-            "$push": {
-                f"meta_data.{ADJUSTMENTS_KEY}": {
-                    "at": datetime.now(TEHRAN).isoformat(),
-                    "action": "flagged",
-                    "coins": str(coins),
-                    "reason": "debt_gone_before_tagging",
-                }
-            },
-        })
-        if getattr(result, "modified_count", 0):
-            flagged += coins
-    if flagged:
-        logger.warning(
-            "invoice.recovery.adjusted invoice=%s tenant=%s action=flagged "
-            "manual_credit_coins=%s invoice_coins=%s",
-            invoice.uid,
-            invoice.tenant_id,
-            flagged,
-            invoice.coin_amount,
-        )
-
-
 async def _bill_debt_by_ids(
     enrollment_ids: list[str], invoice_id: str, due_date: datetime
 ) -> None:
@@ -397,6 +410,31 @@ async def _bill_debt(
 ) -> None:
     """Tag the newly billed debt with its invoice and that invoice's due date."""
     await _bill_debt_by_ids(enrollment_ids, invoice_id, due_date)
+
+
+def _row_lists(
+    scope: _DebtScope, period: str, covered: list[tuple[str, str]]
+) -> dict | None:
+    """
+    The compact row lists stored with a new invoice: ids and coins as two
+    parallel lists (no per-row dicts). Above ``MAX_ROW_LIST_BYTES`` nothing is
+    stored, so the invoice stays far below MongoDB's 16 MiB limit; recovery then
+    uses the old attach rule for it.
+    """
+    size = sum(len(uid) + len(coins) + 16 for uid, coins in covered)
+    if size > MAX_ROW_LIST_BYTES:
+        logger.warning(
+            "invoice.issue.row_list_skipped tenant=%s period=%s rows=%d bytes=%d",
+            scope.tenant_id,
+            period,
+            len(covered),
+            size,
+        )
+        return None
+    return {
+        COVERED_IDS_KEY: [uid for uid, _ in covered],
+        COVERED_COINS_KEY: [coins for _, coins in covered],
+    }
 
 
 async def issue_monthly_invoices(
@@ -470,6 +508,7 @@ async def issue_monthly_invoices(
             else DEFAULT_INVOICE_DUE_DAYS
         )
         due_date = (issue_time + timedelta(days=due_days)).replace(tzinfo=None)
+        covered = [(enrollment.uid, str(row_debt)) for enrollment, row_debt in unbilled]
         try:
             invoice = await Invoice(
                 tenant_id=scope.tenant_id,
@@ -479,12 +518,7 @@ async def issue_monthly_invoices(
                 coin_amount=debt,
                 irr_amount=(debt * rate).quantize(Decimal("1")),
                 due_date=due_date,
-                meta_data={
-                    COVERED_IDS_KEY: [enrollment.uid for enrollment, _ in unbilled],
-                    COVERED_COINS_KEY: {
-                        enrollment.uid: str(debt) for enrollment, debt in unbilled
-                    },
-                },
+                meta_data=_row_lists(scope, period, covered),
             ).save()
         except DuplicateKeyError:
             # An overlapping run saved this scope's invoice first. Its invoice

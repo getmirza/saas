@@ -152,3 +152,42 @@ def test_counts_old_untagged_invoice_merging_own_workspace_and_another_users_deb
     result.pop("_candidates")
     assert not any(name in str(result) for name in ("'w'", "'v'", "inv-old"))
     assert {n: list(db[n].find()) for n in before} == before
+
+
+def test_merged_own_workspace_invoice_is_counted_whoever_owns_it() -> None:
+    # Reviewer's reproduction: U owes 2 and V owes 3, both in workspace U; the
+    # old untagged open invoice (5 coins) is owned by V.
+    db = mongomock.MongoClient()["saas"]
+    old = _invoice("v", "u", "5", "pending")
+    old["uid"] = "inv-owned-by-v"
+    db["invoice"].insert_one(old)
+    db["enrollment"].insert_many([
+        _enrollment("u", "u", "2"),
+        _enrollment("v", "u", "3"),
+    ])
+    before = {n: list(db[n].find()) for n in ("enrollment", "invoice")}
+
+    result = count_double_billed(db)
+
+    assert result["untagged_merged_own_workspace_invoices"] == 1
+    assert result["untagged_merged_own_workspace_users"] == 1
+    # at most the larger of the two parts: either could be billed again
+    assert result["untagged_merged_own_workspace_coins_upper_bound"] == Decimal(3)
+    result.pop("_candidates")
+    assert not any(name in str(result) for name in ("'u'", "'v'", "inv-owned"))
+    assert {n: list(db[n].find()) for n in before} == before
+
+
+def test_reports_the_most_rows_any_invoice_has_to_size_the_row_lists() -> None:
+    db = mongomock.MongoClient()["saas"]
+    for index in range(3):
+        row = _enrollment(f"u{index}", None, "1")
+        row["invoice_id"] = "big"
+        db["enrollment"].insert_one(row)
+    other = _enrollment("x", None, "1")
+    other["invoice_id"] = "small"
+    db["enrollment"].insert_one(other)
+
+    result = count_double_billed(db)
+
+    assert result["max_tagged_rows_per_invoice"] == 3

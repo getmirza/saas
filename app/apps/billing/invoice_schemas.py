@@ -6,14 +6,10 @@ from fastapi_mongo_base.schemas import TenantUserEntitySchema
 from fastapi_mongo_base.utils.bsontools import decimal_amount
 from pydantic import BaseModel, Field, field_validator
 
-# Keys of Invoice.meta_data written by the invoice run.
-COVERED_IDS_KEY = "enrollment_ids"  # internal: debt rows the amount was built from
-COVERED_COINS_KEY = "enrollment_coins"  # internal: coins per row at issue time
-ADJUSTMENTS_KEY = "adjustments"  # audit of reductions, voids and flags
-MANUAL_CREDIT_ROWS_KEY = "manual_credit_rows"  # internal: coins to credit, per row
-MANUAL_CREDIT_KEY = "manual_credit_coins"  # response only: the total of those rows
-# Only these keys leave the service; row ids stay inside.
-PUBLIC_META_KEYS = frozenset({ADJUSTMENTS_KEY, MANUAL_CREDIT_KEY})
+# Keys of Invoice.meta_data written by the invoice run. Internal: never returned.
+COVERED_IDS_KEY = "enrollment_ids"  # debt rows the amount was built from
+COVERED_COINS_KEY = "enrollment_coins"  # coins per row at issue time, same order
+INTERNAL_META_KEYS = frozenset({COVERED_IDS_KEY, COVERED_COINS_KEY})
 
 
 class InvoiceStatus(StrEnum):
@@ -53,13 +49,7 @@ class InvoiceResponseSchema(InvoiceSchema):
     def hide_internal_meta(cls, value: dict | None) -> dict | None:
         if value is None:
             return None
-        public = {k: v for k, v in value.items() if k in PUBLIC_META_KEYS}
-        rows = value.get(MANUAL_CREDIT_ROWS_KEY) or {}
-        if rows:
-            public[MANUAL_CREDIT_KEY] = str(
-                sum((Decimal(str(coins)) for coins in rows.values()), Decimal(0))
-            )
-        return public
+        return {k: v for k, v in value.items() if k not in INTERNAL_META_KEYS}
 
 
 class InvoiceIssueResponse(BaseModel):

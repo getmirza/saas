@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -614,7 +615,10 @@ async def _borrowed_row(tenant: str, user: str, workspace: str | None) -> Enroll
 @pytest.mark.asyncio
 @pytest.mark.parametrize("how", ["deleted", "settled"])
 async def test_team_invoice_is_found_when_its_oldest_row_stops_counting(
-    tenant_id: str, monkeypatch: pytest.MonkeyPatch, how: str
+    tenant_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    how: str,
 ) -> None:
     # Team T: alice owes 2 (older), bob owes 3. The run saves the team invoice
     # (filed under alice) and stops. Alice's row then leaves the debt.
@@ -635,16 +639,36 @@ async def test_team_invoice_is_found_when_its_oldest_row_stops_counting(
     invoices = await _invoices(tenant_id)
     open_invoices = [i for i in invoices if i.status == InvoiceStatus.pending]
     assert len(invoices) == 1  # never a second invoice for this team and period
-    # The invoice is never changed: 5 as issued, alice's 2 coins flagged to credit.
+    # The invoice is never changed: 5 as issued; alice's 2 coins raise the alert.
     assert [i.coin_amount for i in open_invoices] == [Decimal(5)]
-    assert _credited(invoices[0]) == Decimal(2)
+    assert "adjustments" not in (invoices[0].meta_data or {})
     assert (await Enrollment.get_by_uid(bob_row.uid)).invoice_id == invoices[0].uid
+    assert {w["coins"] for w in _not_owed_warnings(caplog)} == {"2"}
 
 
-def _credited(invoice: Invoice) -> Decimal:
-    """Coins flagged for a manual credit: the sum of the per-row records."""
-    rows = invoice.meta_data.get("manual_credit_rows", {})
-    return sum((Decimal(str(coins)) for coins in rows.values()), Decimal(0))
+@pytest.fixture(autouse=True)
+def _recovery_logger_captured(caplog: pytest.LogCaptureFixture) -> None:
+    # Settings.config_logger() disables and re-routes loggers that already exist:
+    # switch this one back on so its records reach the capture handler. Set
+    # by hand, not with monkeypatch: the interruption helpers call
+    # ``monkeypatch.undo()``, which would revert it.
+    from apps.billing import invoice_services
+
+    log = invoice_services.logger
+    saved = (log.disabled, log.propagate, log.level)
+    log.disabled, log.propagate, log.level = False, True, logging.INFO
+    yield
+    log.disabled, log.propagate, log.level = saved
+
+
+def _not_owed_warnings(caplog: pytest.LogCaptureFixture) -> list[dict[str, str]]:
+    """Fields of every invoice.recovery.row_not_owed warning, in order."""
+    found = []
+    for record in caplog.records:
+        message = record.getMessage()
+        if message.startswith("invoice.recovery.row_not_owed"):
+            found.append(dict(part.split("=", 1) for part in message.split()[1:]))
+    return found
 
 
 async def _crash_with_rows(
@@ -670,9 +694,20 @@ async def _settle(row: Enrollment) -> None:
     await row.set({"meta_data": {"settled_debt": str(row.bundles[0].quota)}})
 
 
+def _unchanged(invoice: Invoice, coins: str) -> None:
+    assert (invoice.status, invoice.coin_amount) == (
+        InvoiceStatus.pending,
+        Decimal(coins),
+    )
+    assert invoice.irr_amount == Decimal(coins) * 1000
+    assert not {"adjustments", "manual_credit_rows", "manual_credit_coins"} & set(
+        invoice.meta_data or {}
+    )  # recovery writes nothing into the invoice
+
+
 @pytest.mark.asyncio
-async def test_debt_refunded_in_the_crash_gap_is_flagged_and_the_invoice_unchanged(
-    tenant_id: str, monkeypatch: pytest.MonkeyPatch
+async def test_debt_refunded_in_the_crash_gap_raises_an_alert_and_changes_nothing(
+    tenant_id: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     # The refund of a charge makes its debt 0 while the lock is down. On main
     # the cancel route does not yet reduce a borrowed debt (that is PR #11), so
@@ -680,41 +715,85 @@ async def test_debt_refunded_in_the_crash_gap_is_flagged_and_the_invoice_unchang
     rows = await _crash_with_rows(tenant_id, monkeypatch, ["3", "1"])
     await _settle(rows[0])  # the 3-coin charge is refunded
 
-    for reference in (REFERENCE, REFERENCE, NEXT_MONTH):  # reruns change nothing
+    for reference in (REFERENCE, REFERENCE, NEXT_MONTH):
         await _run(tenant_id, reference)
 
     (invoice,) = await _invoices(tenant_id)
-    assert (invoice.status, invoice.coin_amount) == (InvoiceStatus.pending, Decimal(4))
-    assert invoice.irr_amount == Decimal(4000)
-    assert _credited(invoice) == Decimal(3)
-    assert len(invoice.meta_data["adjustments"]) == 1
-    assert invoice.meta_data["adjustments"][0]["action"] == "flagged"
+    _unchanged(invoice, "4")
     assert (await Enrollment.get_by_uid(rows[0].uid)).invoice_id is None
     assert (await Enrollment.get_by_uid(rows[1].uid)).invoice_id == invoice.uid
+    warnings = _not_owed_warnings(caplog)
+    assert len(warnings) == 3  # every rerun repeats it; nothing makes it stop
+    assert {(w["invoice"], w["tenant"], w["rows"], w["coins"]) for w in warnings} == {
+        (invoice.uid, tenant_id, "1", "3")
+    }
+    assert "user" not in caplog.text.lower().replace("user-", "")  # no user content
 
 
 @pytest.mark.asyncio
-async def test_two_refunds_in_the_crash_gap_add_up_once_each(
-    tenant_id: str, monkeypatch: pytest.MonkeyPatch
+async def test_the_alert_follows_the_loss_as_it_grows(
+    tenant_id: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    rows = await _crash_with_rows(tenant_id, monkeypatch, ["3", "2", "1"])
-    await _settle(rows[0])
-    await _settle(rows[2])
+    from apps.billing import invoice_services
 
-    for _ in range(3):
+    rows = await _crash_with_rows(tenant_id, monkeypatch, ["3", "2"])
+    await rows[1].set({"meta_data": {"settled_debt": "2"}})
+
+    async def crash(*_args: object, **_kwargs: object) -> None:  # ruff: ignore[unused-async] -- stands in for an async function
+        raise RuntimeError("crash while tagging")
+
+    monkeypatch.setattr(invoice_services, "_tag_rows", crash)
+    with pytest.raises(RuntimeError, match="crash while tagging"):
+        await _run(tenant_id, REFERENCE)  # alerts 2 coins, tags nothing
+    monkeypatch.undo()
+    await _settle(rows[0])  # later, the 3-coin row goes too
+    await _run(tenant_id, REFERENCE)
+
+    assert [w["coins"] for w in _not_owed_warnings(caplog)] == ["2", "5"]
+
+
+@pytest.mark.asyncio
+async def test_the_alert_is_sent_before_any_state_change(
+    tenant_id: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from apps.billing import invoice_services
+
+    rows = await _crash_with_rows(tenant_id, monkeypatch, ["3", "1"])
+    await _settle(rows[0])
+
+    async def crash(*_args: object, **_kwargs: object) -> None:  # ruff: ignore[unused-async] -- stands in for an async function
+        raise RuntimeError("crash while tagging")
+
+    monkeypatch.setattr(invoice_services, "_tag_rows", crash)
+    with pytest.raises(RuntimeError, match="crash while tagging"):
         await _run(tenant_id, REFERENCE)
 
-    (invoice,) = await _invoices(tenant_id)
-    assert (invoice.status, invoice.coin_amount) == (InvoiceStatus.pending, Decimal(6))
-    assert _credited(invoice) == Decimal(4)
-    assert len(invoice.meta_data["adjustments"]) == 2
+    assert len(_not_owed_warnings(caplog)) == 1  # already out, nothing was tagged
 
 
 @pytest.mark.asyncio
-async def test_every_row_refunded_flags_all_coins_and_never_voids(
+async def test_the_alert_also_reaches_sentry_when_it_is_active(
     tenant_id: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import sentry_sdk
+
     rows = await _crash_with_rows(tenant_id, monkeypatch, ["3", "1"])
+    await _settle(rows[0])
+    sent: list[str] = []
+    monkeypatch.setattr(
+        sentry_sdk, "capture_message", lambda message, *a, **k: sent.append(message)
+    )
+
+    await _run(tenant_id, REFERENCE)
+
+    assert sent == ["invoice.recovery.row_not_owed"]
+
+
+@pytest.mark.asyncio
+async def test_two_refunds_and_all_refunded_leave_the_invoice_as_issued(
+    tenant_id: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    rows = await _crash_with_rows(tenant_id, monkeypatch, ["3", "2", "1"])
     for row in rows:
         await _settle(row)
 
@@ -722,8 +801,26 @@ async def test_every_row_refunded_flags_all_coins_and_never_voids(
     await _run(tenant_id, REFERENCE)
 
     (invoice,) = await _invoices(tenant_id)
-    assert (invoice.status, invoice.coin_amount) == (InvoiceStatus.pending, Decimal(4))
-    assert _credited(invoice) == Decimal(4)
+    _unchanged(invoice, "6")
+    for row in rows:
+        assert (await Enrollment.get_by_uid(row.uid)).invoice_id is None
+    assert [w["coins"] for w in _not_owed_warnings(caplog)] == ["6", "6"]
+
+
+@pytest.mark.asyncio
+async def test_a_partly_repaid_row_is_tagged_and_the_excess_is_reported(
+    tenant_id: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    rows = await _crash_with_rows(tenant_id, monkeypatch, ["3", "1"])
+    await rows[0].set({"meta_data": {"settled_debt": "2"}})  # 1 of 3 still owed
+
+    await _run(tenant_id, REFERENCE)
+
+    (invoice,) = await _invoices(tenant_id)
+    _unchanged(invoice, "4")
+    assert (await Enrollment.get_by_uid(rows[0].uid)).invoice_id == invoice.uid
+    (warning,) = _not_owed_warnings(caplog)
+    assert (warning["rows"], warning["coins"], warning["over_debt"]) == ("0", "0", "2")
 
 
 @pytest.mark.asyncio
@@ -738,8 +835,7 @@ async def test_a_payment_arriving_during_recovery_is_not_overwritten(
     original = invoice_services._fresh_leftovers
 
     async def pay_meanwhile(candidates: list) -> dict:
-        # The customer's payment lands after recovery read the invoice and
-        # before it writes.
+        # The customer's payment lands after recovery read the invoice.
         monkeypatch.setattr(invoice_services, "_fresh_leftovers", original)
         await mark_invoice_paid(invoice_id=invoice.uid, purchase_id="purchase-1")
         return await original(candidates)
@@ -753,7 +849,6 @@ async def test_a_payment_arriving_during_recovery_is_not_overwritten(
     assert after.paid_at is not None
     assert after.purchase_id == "purchase-1"
     assert after.coin_amount == Decimal(4)
-    assert _credited(after) == Decimal(3)
 
 
 @pytest.mark.asyncio
@@ -834,16 +929,10 @@ async def test_invoice_responses_do_not_expose_debt_row_ids(
         due_date=datetime(2026, 12, 1),
         meta_data={
             "enrollment_ids": ["row-a", "row-b"],
-            "enrollment_coins": {"row-a": "1", "row-b": "1"},
-            "manual_credit_rows": {"row-a": "1", "row-b": "0.5"},
-            "adjustments": [{"action": "flagged", "coins": "1"}],
+            "enrollment_coins": ["1", "1"],
+            "note": "kept",
         },
     ).save()
-    from bson.decimal128 import Decimal128
-
-    await Invoice.find_one({"uid": invoice.uid}).update({
-        "$set": {"meta_data.manual_credit_coins": Decimal128("1.5")}
-    })
     try:
         detail = await authenticated_client.get(f"/invoices/{invoice.uid}")
         listing = await authenticated_client.get("/invoices?limit=50")
@@ -853,13 +942,10 @@ async def test_invoice_responses_do_not_expose_debt_row_ids(
     assert detail.status_code == 200, detail.text
     listed = next(i for i in listing.json()["items"] if i["uid"] == invoice.uid)
     for body in (detail.json(), listed):
+        assert "row-a" not in str(body)
         assert "enrollment_ids" not in str(body)
         assert "enrollment_coins" not in str(body)
-        assert "row-a" not in str(body)  # not even inside the credit records
-        assert body["meta_data"] == {
-            "adjustments": [{"action": "flagged", "coins": "1"}],
-            "manual_credit_coins": "1.5",
-        }
+        assert body["meta_data"] == {"note": "kept"}
 
 
 # --- Recovery decides "does this row still owe" from the database, not Redis ---
@@ -891,13 +977,12 @@ async def test_recovery_tags_a_row_that_owes_in_the_database_whatever_the_cache_
 
     (invoice,) = await _invoices(tenant_id)
     assert (await Enrollment.get_by_uid(row.uid)).invoice_id == invoice.uid
-    assert "manual_credit_rows" not in (invoice.meta_data or {})  # nothing flagged
     assert invoice.coin_amount == Decimal(3)
 
 
 @pytest.mark.asyncio
-async def test_recovery_flags_a_row_the_database_says_is_paid_back_despite_the_cache(
-    tenant_id: str, monkeypatch: pytest.MonkeyPatch
+async def test_recovery_alerts_for_a_row_the_database_says_is_paid_back_despite_cache(
+    tenant_id: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     # In the database a reversal restored the coins (debt 0). A stale cache
     # entry still says they are spent (debt 3).
@@ -926,5 +1011,45 @@ async def test_recovery_flags_a_row_the_database_says_is_paid_back_despite_the_c
 
     (invoice,) = await _invoices(tenant_id)
     assert (await Enrollment.get_by_uid(row.uid)).invoice_id is None
-    assert _credited(invoice) == Decimal(3)
-    assert invoice.coin_amount == Decimal(3)  # the invoice itself is unchanged
+    _unchanged(invoice, "3")
+    assert [w["coins"] for w in _not_owed_warnings(caplog)] == ["3"]
+
+
+@pytest.mark.asyncio
+async def test_a_row_list_too_big_for_the_invoice_is_not_stored(
+    tenant_id: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from apps.billing import invoice_services
+
+    monkeypatch.setattr(invoice_services, "MAX_ROW_LIST_BYTES", 100)
+    user = f"user-{uuid4()}"
+    for _ in range(4):  # ~4 x 50 bytes of ids and coins > the fake 100-byte limit
+        await _borrow(tenant_id, user, "1")
+
+    await _run(tenant_id, REFERENCE)
+
+    (invoice,) = await _invoices(tenant_id)
+    assert "enrollment_ids" not in (invoice.meta_data or {})  # old attach rule
+    assert "invoice.issue.row_list_skipped" in caplog.text
+    rows = await Enrollment.find({"tenant_id": tenant_id}).to_list()
+    assert {row.invoice_id for row in rows} == {invoice.uid}  # still tagged
+    await _run(tenant_id, NEXT_MONTH)
+    assert len(await _invoices(tenant_id)) == 1
+
+
+@pytest.mark.asyncio
+async def test_row_lists_are_compact_and_aligned(tenant_id: str) -> None:
+    user = f"user-{uuid4()}"
+    await _borrow(tenant_id, user, "3")
+    await _borrow(tenant_id, user, "1.5")
+
+    await _run(tenant_id, REFERENCE)
+
+    (invoice,) = await _invoices(tenant_id)
+    ids, coins = (
+        invoice.meta_data["enrollment_ids"],
+        invoice.meta_data["enrollment_coins"],
+    )
+    assert isinstance(coins, list)  # parallel list, no per-row dict
+    assert len(ids) == len(coins) == 2
+    assert sorted(Decimal(c) for c in coins) == [Decimal("1.5"), Decimal(3)]

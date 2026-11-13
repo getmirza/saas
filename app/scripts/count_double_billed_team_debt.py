@@ -20,7 +20,8 @@ borrowed coin quota. Treat totals as "at most".
 Three checks (all counts and coin upper bounds): issued personal invoices that
 repeat team debt; real-team debt inside an open personal invoice (tagged or
 not); and old untagged open invoices that merge a user's own-workspace debt
-with another user's debt in that workspace (run this one before deploying).
+with another user's debt in that workspace, whoever owns the invoice (run this
+one before deploying). It also prints the most rows any invoice has tagged.
 
 Output holds counts and totals only. User ids appear nowhere; ``--show-hashes``
 adds a short salted hash per candidate for cross-checking.
@@ -126,13 +127,15 @@ def _untagged_merged_own_workspace_invoices(
     db: Any, scope: dict[str, Any], invoices: list[dict]
 ) -> list[dict[str, Any]]:
     """
-    Old open invoices built from one workspace that is a user's own id, with
-    that user's debt and another user's debt in it, and no row tagged to them.
+    Old open invoices that merge one user's own-workspace debt with other
+    users' debt in that same workspace, with no row tagged to them.
 
-    Main built one invoice for such a merged scope. Without tags the new code
-    cannot tell which rows are on it, so it can bill the other user's part
-    again. The count is an upper bound: the other users' unpaid coins in that
-    workspace, at most the invoice's coins. Counts only; nothing to fix in code.
+    Main built one invoice for such a merged workspace (whoever it was filed
+    under). Without tags the new code cannot tell which rows are on it, and
+    bills one part again: the other users' part if the invoice is the owner's,
+    the owner's part if it is filed under another user. So the check does not
+    look at the invoice owner. The bound is an upper bound: the larger of the
+    two parts, at most the invoice's coins. Counts only; nothing to fix in code.
     """
     tagged = {
         row["invoice_id"]
@@ -140,16 +143,16 @@ def _untagged_merged_own_workspace_invoices(
             {**scope, "invoice_id": {"$nin": [None, ""]}}, {"invoice_id": 1}
         )
     }
-    candidates: dict[tuple[str, str], dict] = {
-        (i["tenant_id"], i["workspace_id"]): i
-        for i in invoices
-        if i.get("status") == "pending"
-        and i.get("workspace_id")
-        and i.get("workspace_id") == i.get("user_id")
-        and (i.get("meta_data") or {}).get("enrollment_ids") is None
-        and i.get("uid") not in tagged
-    }
-    owners: set[tuple[str, str]] = set()
+    candidates: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for invoice in invoices:
+        if (
+            invoice.get("status") == "pending"
+            and invoice.get("workspace_id")
+            and (invoice.get("meta_data") or {}).get("enrollment_ids") is None
+            and invoice.get("uid") not in tagged
+        ):
+            candidates[invoice["tenant_id"], invoice["workspace_id"]].append(invoice)
+    own: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
     others: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
     for enrollment in db["enrollment"].find({
         **scope,
@@ -161,10 +164,7 @@ def _untagged_merged_own_workspace_invoices(
         key = (enrollment["tenant_id"], enrollment["workspace_id"])
         if key not in candidates:
             continue
-        if enrollment["user_id"] == enrollment["workspace_id"]:
-            owners.add(key)
-            continue
-        others[key] += sum(
+        coins = sum(
             (
                 _dec(b.get("quota"))
                 for b in enrollment.get("bundles", [])
@@ -172,18 +172,34 @@ def _untagged_merged_own_workspace_invoices(
             ),
             Decimal(0),
         )
+        target = own if enrollment["user_id"] == enrollment["workspace_id"] else others
+        target[key] += coins
     return [
         {
             "tenant_id": key[0],
             "user_id": key[1],
-            "invoice": (key[0], candidates[key].get("uid")),
+            "invoice": (key[0], invoice.get("uid")),
             "coins_upper_bound": min(
-                others[key], _dec(candidates[key].get("coin_amount"))
+                max(own[key], others[key]), _dec(invoice.get("coin_amount"))
             ),
         }
-        for key in owners
-        if others.get(key, Decimal(0)) > 0
+        for key, listed in candidates.items()
+        if own.get(key, Decimal(0)) > 0 and others.get(key, Decimal(0)) > 0
+        for invoice in listed
     ]
+
+
+def _max_tagged_rows_per_invoice(db: Any, scope: dict[str, Any]) -> int:
+    """
+    The most debt rows any invoice has tagged: sizes the row lists that new
+    invoices store (the limit is MAX_ROW_LIST_BYTES, the order of 100,000 rows).
+    """
+    per_invoice: dict[str, int] = defaultdict(int)
+    for row in db["enrollment"].find(
+        {**scope, "invoice_id": {"$nin": [None, ""]}}, {"invoice_id": 1}
+    ):
+        per_invoice[row["invoice_id"]] += 1
+    return max(per_invoice.values(), default=0)
 
 
 def count_double_billed(db: Any, tenant_id: str | None = None) -> dict[str, Any]:
@@ -279,6 +295,7 @@ def count_double_billed(db: Any, tenant_id: str | None = None) -> dict[str, Any]
         "team_debt_coins_upper_bound": sum(
             (o["coins_upper_bound"] for o in own), Decimal(0)
         ),
+        "max_tagged_rows_per_invoice": _max_tagged_rows_per_invoice(db, scope),
         "untagged_merged_own_workspace_invoices": len(merged),
         "untagged_merged_own_workspace_users": len({
             (m["tenant_id"], m["user_id"]) for m in merged
