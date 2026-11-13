@@ -20,11 +20,10 @@ from apps.usage.models import RefundRepairItem, Usage
 from tests.test_cancel_restores_balance import (
     _charge,
     _pack,
-    _settle,
     _snapshot,
 )
 from tests.test_cancel_restores_balance import tenant as tenant_fixture
-from tests.test_repair_refunds import _old_reversal, _run
+from tests.test_repair_refunds import _old_reversal, _pay, _run, _settle
 
 tenant = tenant_fixture
 

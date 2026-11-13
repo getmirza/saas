@@ -18,13 +18,36 @@ from tests.test_cancel_restores_balance import (
     _cancel,
     _charge,
     _pack,
-    _settle,
     _snapshot,
 )
 from tests.test_cancel_restores_balance import tenant as tenant_fixture
 
 # The same postpaid tenant fixture as the cancel tests.
 tenant = tenant_fixture
+
+
+async def _pay(tenant_id: str, amount: str | Decimal) -> Decimal:
+    """A money payment: settles debt AND leaves the payment record the product
+    writes, which the repair needs as evidence that money was paid."""
+    from apps.billing.payment_history import record_payment
+    from apps.billing.settlement import settle_borrowed_debt
+
+    applied = await settle_borrowed_debt(
+        tenant_id=tenant_id, user_id=USER, asset="coin", amount=Decimal(amount)
+    )
+    if applied > 0:
+        await record_payment(
+            tenant_id=tenant_id,
+            user_id=USER,
+            asset="coin",
+            amount=applied,
+            settled_debt=applied,
+        )
+    return applied
+
+
+async def _settle(tenant_id: str, amount: str | Decimal) -> None:
+    await _pay(tenant_id, amount)
 
 
 async def _old_reversal(usage: Usage) -> Usage:

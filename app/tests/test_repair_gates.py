@@ -15,11 +15,10 @@ from apps.usage import repair_refunds
 from tests.test_cancel_restores_balance import (
     _charge,
     _pack,
-    _settle,
     _snapshot,
 )
 from tests.test_cancel_restores_balance import tenant as tenant_fixture
-from tests.test_repair_refunds import _old_reversal, _run
+from tests.test_repair_refunds import _old_reversal, _pay, _run, _settle
 from tests.test_repair_state_machine import CrashError, _inject
 
 tenant = tenant_fixture

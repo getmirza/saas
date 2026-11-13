@@ -22,11 +22,10 @@ from tests.test_cancel_restores_balance import (
     USER,
     _charge,
     _pack,
-    _settle,
     _snapshot,
 )
 from tests.test_cancel_restores_balance import tenant as tenant_fixture
-from tests.test_repair_refunds import _old_reversal, _run
+from tests.test_repair_refunds import _old_reversal, _pay, _run, _settle
 from tests.test_repair_state_machine import CrashError, _inject
 
 tenant = tenant_fixture
@@ -56,11 +55,7 @@ async def test_a_payment_in_the_crash_gap_is_returned_exactly(
         pytest.skip("this item has fewer writes")
     # The user pays while the item is half done. Once the correction has
     # cleared the debt there is nothing left to pay and nothing is applied.
-    from apps.billing.settlement import settle_borrowed_debt
-
-    applied = await settle_borrowed_debt(
-        tenant_id=tenant, user_id=USER, asset="coin", amount=Decimal(gap)
-    )
+    applied = await _pay(tenant, gap)
 
     await _run(tenant, apply=True)
     _, second = await _run(tenant, apply=True)
