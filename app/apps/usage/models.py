@@ -21,16 +21,17 @@ class Usage(UsageSchema, TenantUserEntity):
                 partialFilterExpression={"idempotency_key": {"$type": "string"}},
             ),
             # Serves the latest-usage-per-enrollment lookup.
-            IndexModel([
-                ("consumptions.enrollment_id", ASCENDING),
-                ("created_at", DESCENDING),
-            ]),
-            IndexModel([
-                ("tenant_id", ASCENDING),
-                ("actor_type", ASCENDING),
-                ("actor_id", ASCENDING),
-                ("created_at", DESCENDING),
-            ]),
+            IndexModel(
+                [("consumptions.enrollment_id", ASCENDING), ("created_at", DESCENDING)]
+            ),
+            IndexModel(
+                [
+                    ("tenant_id", ASCENDING),
+                    ("actor_type", ASCENDING),
+                    ("actor_id", ASCENDING),
+                    ("created_at", DESCENDING),
+                ]
+            ),
         ]
 
     @classmethod
@@ -38,8 +39,7 @@ class Usage(UsageSchema, TenantUserEntity):
         # Fetch the latest usage for the given enrollment_id,
         # sorted by the creation time in descending order
         usages = (
-            await cls
-            .find({"consumptions.enrollment_id": enrollment_id})
+            await cls.find({"consumptions.enrollment_id": enrollment_id})
             .sort([("created_at", DESCENDING)])
             .to_list(1)  # Limit to the first result
         )
