@@ -20,12 +20,13 @@ borrowed coin quota. Treat totals as "at most".
 Three checks (all counts and coin upper bounds): issued personal invoices that
 repeat team debt; real-team debt inside an open personal invoice (tagged or
 not); and old untagged open invoices that merge a user's own-workspace debt
-with another user's debt in that workspace, whoever owns the invoice (run this
-one is optional: the owner decided that old cases do not matter). It also prints the sizes the row lists depend on: the
-most rows any invoice has tagged, the largest open invoice and the largest scope
-of uninvoiced debt (also per tenant, tenant hashed), and `row_list_check`: STOP
-at 10,000 rows or more. The row-size gate (`row_list_check`) is the one check
-that protects the size cutoff and stays on the deploy checklist.
+with another user's debt in that workspace, whoever owns the invoice. These
+checks are optional: the owner decided that old cases do not matter.
+
+It also prints the sizes the row lists depend on: the most rows any invoice has
+tagged, the largest open invoice and the largest scope of uninvoiced debt (also
+per tenant, tenant hashed), and `row_list_check`: STOP at 10,000 rows or more.
+That row-size gate protects the size cutoff and stays on the deploy checklist.
 
 Output holds counts and totals only. User ids appear nowhere; ``--show-hashes``
 adds a short salted hash per candidate for cross-checking.
