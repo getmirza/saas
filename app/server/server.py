@@ -6,7 +6,10 @@ from contextlib import asynccontextmanager
 from fastapi import APIRouter, FastAPI
 from fastapi_mongo_base.core import app_factory
 
-from apps.billing import Invoice, PaymentRecord  # noqa: F401 — register document models
+from apps.billing import (  # ruff: ignore[unused-import] — register document models
+    Invoice,
+    PaymentRecord,
+)
 from apps.billing.invoice_routes import router as invoice_router
 from apps.billing.scheduler import (
     create_invoice_scheduler,
@@ -14,6 +17,10 @@ from apps.billing.scheduler import (
     stop_invoice_scheduler,
 )
 from apps.enrollment.routes import router as enrollment_router
+from apps.usage.routes import (
+    CacheUnavailableError,
+    cache_unavailable_handler,
+)
 from apps.usage.routes import router as usage_router
 from utils.sentry_filters import install_sentry_filters, mark_lifespan_startup_complete
 from utils.tracing import install_tracing
@@ -84,6 +91,7 @@ app = app_factory.create_app(
     lifespan_func=lifespan,
 )
 install_tracing(app)
+app.add_exception_handler(CacheUnavailableError, cache_unavailable_handler)
 
 
 @app.get("/health", include_in_schema=False)

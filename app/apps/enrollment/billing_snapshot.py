@@ -108,8 +108,13 @@ async def debt_by_enrollment(
     user_id: str | None = None,
     workspace_id: str | None = None,
     variant: str | None = None,
+    fresh: bool = False,
 ) -> list[tuple[Enrollment, Decimal]]:
-    """Each unpaid borrowed enrollment in scope with its unsettled debt."""
+    """
+    Each unpaid borrowed enrollment in scope with its unsettled debt.
+
+    ``fresh`` reads the database, not the cache (an invoice run writes from it).
+    """
     scope: dict[str, object] = {"tenant_id": tenant_id, "is_deleted": False}
     if workspace_id:
         scope["workspace_id"] = workspace_id
@@ -128,7 +133,7 @@ async def debt_by_enrollment(
         await Enrollment.find(query).to_list(),
         variant,
     )
-    leftovers = await Enrollment.get_leftover_bundles_map(enrollments)
+    leftovers = await Enrollment.get_leftover_bundles_map(enrollments, fresh=fresh)
     return [
         (
             enrollment,

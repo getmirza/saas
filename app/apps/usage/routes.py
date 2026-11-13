@@ -2,7 +2,11 @@ import logging
 from datetime import datetime
 
 from fastapi import Request
-from fastapi_mongo_base.core.exceptions import BaseHTTPException
+from fastapi.responses import JSONResponse
+from fastapi_mongo_base.core.exceptions import (
+    BaseHTTPException,
+    base_http_exception_handler,
+)
 from fastapi_mongo_base.schemas import PaginatedResponse
 from fastapi_mongo_base.utils import usso_routes
 from pymongo.errors import DuplicateKeyError
@@ -294,10 +298,9 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             "is_deleted": False,
         })
         if existing:
-            # A crash after the reversal was saved but before its leftover
-            # reached the cache is repaired here: publishing again is safe
-            # (an older write never replaces a newer one).
-            await _publish_or_fail(existing)
+            # A crash after the reversal was saved but before the cache was
+            # settled is repaired here by clearing (never by writing a value).
+            await _clear_or_fail(existing)
             return existing
 
         try:
@@ -353,34 +356,47 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
                 "is_deleted": False,
             })
             if existing:
-                await _publish_or_fail(existing)
+                await _clear_or_fail(existing)
                 return existing
             raise
-        await _publish_or_fail(cancel_item)
+        await _clear_or_fail(cancel_item)
         return cancel_item
 
 
-def _cache_unavailable() -> BaseHTTPException:
-    return BaseHTTPException(
+class CacheUnavailableError(BaseHTTPException):
+    """503 with ``Retry-After``: the balance cache could not be cleared."""
+
+    retry_after_seconds = 5
+
+
+def _cache_unavailable() -> CacheUnavailableError:
+    return CacheUnavailableError(
         status_code=503,
         error_code="cache_unavailable",
         message="The balance cache could not be updated; retry the same request",
     )
 
 
-async def _publish_or_fail(reversal: Usage) -> None:
-    """
-    Make Redis agree with a saved reversal, or fail so the client retries.
+def cache_unavailable_handler(
+    request: Request, exc: CacheUnavailableError
+) -> JSONResponse:
+    """The usual error body, plus ``Retry-After`` (the base handler has none)."""
+    response = base_http_exception_handler(request, exc)
+    response.headers["Retry-After"] = str(exc.retry_after_seconds)
+    return response
 
-    The write-through of the save may have been skipped (crash) or failed
-    (Redis error, swallowed). Publishing is idempotent (an older write never
-    replaces a newer one); if Redis still cannot be written, its entries are
-    removed so readers use the database; if that fails too the request fails
-    (503) instead of leaving a stale balance for the cache lifetime. The
-    reversal is already saved, so the retry only repeats this step.
+
+async def _clear_or_fail(reversal: Usage) -> None:
     """
-    if await leftover_cache.set_many(reversal.leftover_cache_entries()):
-        return
+    Make sure Redis cannot show a balance older than a saved reversal.
+
+    Only ever CLEARS the reversal's entries, never writes a value: a value
+    written now could be older than a later usage whose entry has expired
+    since (the cache refuses an older value only while a newer one is stored),
+    and a replayed cancel would then show, and let a spend use, coins already
+    spent. Readers reload from MongoDB. If Redis cannot be reached the request
+    fails with 503 (retry): the reversal is saved, a retry only repeats this.
+    """
     if not await leftover_cache.invalidate(list(reversal.leftover_cache_entries())):
         raise _cache_unavailable()
 

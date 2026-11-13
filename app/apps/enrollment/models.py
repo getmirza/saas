@@ -67,15 +67,21 @@ class Enrollment(EnrollmentSchema, TenantUserEntity):
 
         return query
 
-    async def get_leftover_bundles(self) -> list[Bundle]:
-        return (await self.get_leftover_bundles_map([self]))[self.uid]
+    async def get_leftover_bundles(self, *, fresh: bool = False) -> list[Bundle]:
+        return (await self.get_leftover_bundles_map([self], fresh=fresh))[self.uid]
 
     @classmethod
     async def get_leftover_bundles_map(
-        cls, enrollments: list[Self]
+        cls, enrollments: list[Self], *, fresh: bool = False
     ) -> dict[str, list[Bundle]]:
         """
         Leftover bundles for many enrollments without per-enrollment queries.
+
+        ``fresh=True`` reads MongoDB only (one aggregation) and neither reads
+        nor writes Redis. Anything that WRITES a balance (a spend, a payment, an
+        invoice run) must use it: the cache is for display and pre-checks, and
+        a stale entry (a refill from before a reversal, a failed publish) must
+        never shape a saved leftover.
 
         Redis first (one round trip); misses are resolved with ONE aggregation
         over usages and written back. Enrollments with no usage use their own
@@ -84,6 +90,12 @@ class Enrollment(EnrollmentSchema, TenantUserEntity):
         from apps.usage.models import Usage
 
         ids = [e.uid for e in enrollments]
+        if fresh:
+            latest = await Usage.get_latest_leftovers(ids)
+            return {
+                e.uid: latest[e.uid][1] if e.uid in latest else e.bundles
+                for e in enrollments
+            }
         cached = await leftover_cache.get_many(ids)
         misses = [uid for uid in ids if uid not in cached]
         if misses:
