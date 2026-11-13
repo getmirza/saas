@@ -55,7 +55,7 @@ async def prepaid_leftover(
     query: dict[str, object] = {
         **scope,
         "status": "active",
-        "start_at": {"$lt": now},
+        "start_at": {"$lte": now},
         "acquisition_type": {"$in": list(AcquisitionType.normal_types())},
         "bundles.asset": asset,
         "$and": [expire_clause, mongo_variant_hint(variant)],

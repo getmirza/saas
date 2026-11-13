@@ -2,11 +2,11 @@
 An enrollment is usable from the instant it starts.
 
 MongoDB (and mongomock) keep datetimes to the millisecond. The active-enrollment
-queries use ``start_at < now``, so an enrollment that starts in the same
-millisecond as the usage is not active yet. A pack saved and spent in one fast
-step (a test, or the transcribe trial created inside the usage request) then
-gives 402 or skips the pack. This made billing tests fail at random: whether
-two steps fell in one millisecond depended on machine speed.
+queries used ``start_at < now``, so an enrollment that started in the same
+millisecond as the usage was not active yet (now ``<=``). A pack saved and
+spent in one fast step (a test, or the transcribe trial created inside the
+usage request) then gave 402 or skipped the pack. This made billing tests fail
+at random: whether two steps fell in one millisecond depended on machine speed.
 
 The clock is frozen here so the same millisecond happens every time.
 """
@@ -53,16 +53,6 @@ async def pack(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Enrollment]:
     await item.delete()
 
 
-_PENDING_FIX = pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "start_at uses $lt; needs $lte in Enrollment.get_active_enrollments_base_query"
-        " and billing_snapshot (finance code, awaiting owner approval)"
-    ),
-)
-
-
-@_PENDING_FIX
 async def test_active_query_includes_enrollment_starting_this_millisecond(
     pack: Enrollment,
 ) -> None:
@@ -73,7 +63,6 @@ async def test_active_query_includes_enrollment_starting_this_millisecond(
     assert [item.uid for item in found] == [pack.uid]
 
 
-@_PENDING_FIX
 async def test_snapshot_counts_enrollment_starting_this_millisecond(
     pack: Enrollment,
 ) -> None:
