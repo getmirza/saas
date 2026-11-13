@@ -13,7 +13,6 @@ from pymongo.errors import DuplicateKeyError
 from usso import UserData
 
 from apps.config.models import Configuration
-from apps.enrollment import leftover_cache
 from apps.enrollment.models import Enrollment
 from utils.access import own_ids, require_own_or_scope, require_scope
 from utils.not_found import NotFoundIs404Mixin
@@ -21,9 +20,18 @@ from utils.not_found import NotFoundIs404Mixin
 from . import usage_lock
 from .actor import usage_actor
 from .models import Usage
-from .refunds import RefundConflictError, plan_reversal, refund_logger
+from .refunds import (
+    RefundConflictError,
+    clear_cache_for,
+    plan_reversal,
+    refund_logger,
+)
 from .schemas import UsageCreateSchema, UsageSchema
 from .services import record_usage
+
+# Keys of corrections written by the one-time repair; clients cannot use them,
+# or a client usage could pose as an already-done repair.
+RESERVED_KEY_PREFIX = "refund-repair:"
 
 logger = logging.getLogger(__name__)
 
@@ -150,6 +158,13 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             AuthorizationException:
                 If the user is not authorized to create an enrollment.
         """
+        if (data.idempotency_key or "").startswith(RESERVED_KEY_PREFIX):
+            raise BaseHTTPException(
+                status_code=422,
+                error_code="reserved_idempotency_key",
+                message=f"Idempotency keys starting with {RESERVED_KEY_PREFIX} "
+                "are reserved",
+            )
         user = await self.get_user(request)
         # A person spends their own coins; charging anyone else needs a scope.
         require_own_or_scope(
@@ -334,7 +349,7 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
         # Cleared BEFORE the write: whatever stale value Redis holds for these
         # entries must not outlive the reversal. If Redis cannot be reached
         # nothing has been written yet, so the client simply retries.
-        if not await leftover_cache.invalidate(list(plan.lines)):
+        if not await clear_cache_for(list(plan.lines)):
             raise _cache_unavailable()
         try:
             await cancel_item.save()
@@ -386,7 +401,7 @@ async def _clear_or_fail(reversal: Usage) -> None:
     spent. Readers reload from MongoDB. If Redis cannot be reached the request
     fails with 503 (retry): the reversal is saved, a retry only repeats this.
     """
-    if not await leftover_cache.invalidate(list(reversal.leftover_cache_entries())):
+    if not await clear_cache_for(list(reversal.leftover_cache_entries())):
         raise _cache_unavailable()
 
 

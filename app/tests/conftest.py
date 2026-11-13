@@ -298,3 +298,16 @@ async def enrollments(
 
     for enrollment in enrollments:
         await enrollment.delete()
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _clean_repair_markers() -> AsyncGenerator[None]:
+    """
+    Unfinished repair markers are found whatever their date, so a marker left
+    by one test must never be seen by the next.
+    """
+    from apps.usage.models import RefundRepairItem
+
+    await RefundRepairItem.get_pymongo_collection().delete_many({})
+    yield
+    await RefundRepairItem.get_pymongo_collection().delete_many({})

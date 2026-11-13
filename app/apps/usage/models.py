@@ -10,7 +10,7 @@ from pymongo import ASCENDING, DESCENDING, IndexModel
 from apps.enrollment import leftover_cache
 from apps.enrollment.schemas import Bundle
 
-from .schemas import UsageSchema
+from .schemas import RefundRepairItemSchema, UsageSchema
 
 
 class Usage(UsageSchema, TenantUserEntity):
@@ -118,3 +118,15 @@ def _plain(bundle: dict) -> dict:
     if hasattr(quota, "to_decimal"):
         quota = quota.to_decimal()
     return {**bundle, "quota": quota}
+
+
+class RefundRepairItem(RefundRepairItemSchema, TenantUserEntity):
+    class Settings:
+        indexes: ClassVar[list[IndexModel]] = [
+            *TenantUserEntity.Settings.indexes,
+            IndexModel(
+                [("tenant_id", ASCENDING), ("key", ASCENDING)],
+                unique=True,
+                name="refund_repair_item_key_unique",
+            ),
+        ]

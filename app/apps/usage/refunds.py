@@ -34,6 +34,7 @@ from decimal import Decimal
 
 from pymongo.errors import DuplicateKeyError
 
+from apps.enrollment import leftover_cache
 from apps.enrollment.billing_scope import resolve_billing_scope
 from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import AcquisitionType, Bundle
@@ -251,6 +252,15 @@ async def find_active_pack(
 def allows_trial(asset: str, meta_data: dict | None) -> bool:
     """Whether a usage may be paid from the trial pack (a transcription)."""
     return asset == "coin" and (meta_data or {}).get("service") == "transcribe"
+
+
+async def clear_cache_for(entry_ids: list[str]) -> bool:
+    """
+    The one way a balance is cleared from Redis after a write (the cancel and the
+    repair share it). Only ever CLEARS, never writes a value: readers reload the
+    database. ``False`` when Redis could not be reached.
+    """
+    return await leftover_cache.invalidate(list(entry_ids))
 
 
 def refund_logger() -> logging.Logger:
