@@ -135,8 +135,8 @@ def interleave(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     original = Enrollment.get_leftover_bundles_map.__func__
 
-    async def slow(cls: type[Enrollment], enrollments: list) -> dict:
-        result = await original(cls, enrollments)
+    async def slow(cls: type[Enrollment], enrollments: list, **kwargs: object) -> dict:
+        result = await original(cls, enrollments, **kwargs)
         await asyncio.sleep(0.05)
         return result
 

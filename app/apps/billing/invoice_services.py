@@ -150,65 +150,89 @@ async def issue_monthly_invoices(
     if not force and jalali_day != 1:
         return result
 
+    from apps.usage import usage_lock  # usage imports billing; avoid a cycle
+
     configurations: dict[str, Configuration | None] = {}
     for scope in await _debt_scopes(tenant_id):
-        open_invoices = await _open_invoices(scope)
-        if open_invoices:
-            await _attach_untagged_debt(scope, open_invoices[0])
+        # A refund (usage cancel) of this scope's debt must not run between
+        # reading the debt and tagging it with the invoice; otherwise the
+        # invoice bills a debt the refund has just cleared.
+        async with usage_lock.hold([_scope_lock_key(scope)]):
+            await _issue_for_scope(scope, period, issue_time, configurations, result)
+    return result
 
-        business_key = {**_invoice_scope_query(scope), "period_jalali": period}
-        if await Invoice.find_one(business_key) is not None:
-            result["skipped"] += 1
-            continue
 
-        # A debt on an open invoice is never billed again. Debt tagged with an
-        # invoice that is no longer open but is still unpaid is billed anew,
-        # so it never stays overdue without an invoice to pay.
-        open_ids = {invoice.uid for invoice in open_invoices}
-        unbilled = [
-            (enrollment, debt)
-            for enrollment, debt in await debt_by_enrollment(
-                tenant_id=scope.tenant_id,
-                user_id=None if scope.workspace_id else scope.user_id,
-                workspace_id=scope.workspace_id,
-                asset="coin",
-            )
-            if debt > 0 and enrollment.invoice_id not in open_ids
-        ]
-        debt = sum((debt for _, debt in unbilled), Decimal(0))
-        if debt <= 0:
-            result["skipped"] += 1
-            continue
+def _scope_lock_key(scope: _DebtScope) -> str:
+    if scope.workspace_id:
+        return f"{scope.tenant_id}:workspace:{scope.workspace_id}"
+    return f"{scope.tenant_id}:user:{scope.user_id}"
 
-        if scope.tenant_id not in configurations:
-            configurations[scope.tenant_id] = await Configuration.get_config(
-                scope.tenant_id
-            )
-        configuration = configurations[scope.tenant_id]
-        rate = (
-            configuration.coin_unit_price_irr
-            if configuration is not None
-            else DEFAULT_COIN_UNIT_PRICE_IRR
-        )
-        due_days = (
-            configuration.invoice_due_days
-            if configuration is not None
-            else DEFAULT_INVOICE_DUE_DAYS
-        )
-        due_date = (issue_time + timedelta(days=due_days)).replace(tzinfo=None)
-        invoice = await Invoice(
+
+async def _issue_for_scope(
+    scope: _DebtScope,
+    period: str,
+    issue_time: datetime,
+    configurations: dict[str, Configuration | None],
+    result: dict,
+) -> None:
+    open_invoices = await _open_invoices(scope)
+    if open_invoices:
+        await _attach_untagged_debt(scope, open_invoices[0])
+
+    business_key = {**_invoice_scope_query(scope), "period_jalali": period}
+    if await Invoice.find_one(business_key) is not None:
+        result["skipped"] += 1
+        return
+
+    # A debt on an open invoice is never billed again. Debt tagged with an
+    # invoice that is no longer open but is still unpaid is billed anew,
+    # so it never stays overdue without an invoice to pay.
+    open_ids = {invoice.uid for invoice in open_invoices}
+    unbilled = [
+        (enrollment, debt)
+        for enrollment, debt in await debt_by_enrollment(
+            fresh=True,
             tenant_id=scope.tenant_id,
-            user_id=scope.user_id,
+            user_id=None if scope.workspace_id else scope.user_id,
             workspace_id=scope.workspace_id,
-            period_jalali=period,
-            coin_amount=debt,
-            irr_amount=(debt * rate).quantize(Decimal("1")),
-            due_date=due_date,
-        ).save()
-        await _bill_debt(
-            [enrollment.uid for enrollment, _ in unbilled], invoice.uid, due_date
+            asset="coin",
         )
-        result["issued"] += 1
+        if debt > 0 and enrollment.invoice_id not in open_ids
+    ]
+    debt = sum((debt for _, debt in unbilled), Decimal(0))
+    if debt <= 0:
+        result["skipped"] += 1
+        return
+
+    if scope.tenant_id not in configurations:
+        configurations[scope.tenant_id] = await Configuration.get_config(
+            scope.tenant_id
+        )
+    configuration = configurations[scope.tenant_id]
+    rate = (
+        configuration.coin_unit_price_irr
+        if configuration is not None
+        else DEFAULT_COIN_UNIT_PRICE_IRR
+    )
+    due_days = (
+        configuration.invoice_due_days
+        if configuration is not None
+        else DEFAULT_INVOICE_DUE_DAYS
+    )
+    due_date = (issue_time + timedelta(days=due_days)).replace(tzinfo=None)
+    invoice = await Invoice(
+        tenant_id=scope.tenant_id,
+        user_id=scope.user_id,
+        workspace_id=scope.workspace_id,
+        period_jalali=period,
+        coin_amount=debt,
+        irr_amount=(debt * rate).quantize(Decimal("1")),
+        due_date=due_date,
+    ).save()
+    await _bill_debt(
+        [enrollment.uid for enrollment, _ in unbilled], invoice.uid, due_date
+    )
+    result["issued"] += 1
     return result
 
 
