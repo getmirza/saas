@@ -59,31 +59,32 @@ def test_counts_personal_invoice_that_repeats_team_debt_and_never_writes() -> No
     assert {n: list(db[n].find()) for n in before} == before
 
 
-def test_counts_own_workspace_debt_on_open_personal_invoice_without_team_invoice() -> (
-    None
-):
+def test_counts_real_team_debt_inside_an_open_personal_invoice() -> None:
     db = mongomock.MongoClient()["saas"]
-    open_invoice = _invoice("u1", None, "5", "pending")
-    open_invoice["uid"] = "inv-open"
+    tagged_invoice = _invoice("u1", None, "5", "pending")
+    tagged_invoice["uid"] = "inv-open"
+    legacy_invoice = _invoice("u2", None, "5", "pending")
+    legacy_invoice["uid"] = "inv-legacy"
     paid_invoice = _invoice("u3", None, "5", "paid")
     paid_invoice["uid"] = "inv-paid"
-    db["invoice"].insert_many([open_invoice, paid_invoice])
-    own = _enrollment("u1", "u1", "4")  # workspace_id == user_id, unpaid
-    own["invoice_id"] = "inv-open"
-    settled = _enrollment("u2", "u2", "4")
+    db["invoice"].insert_many([tagged_invoice, legacy_invoice, paid_invoice])
+    tagged = _enrollment("u1", "teamA", "4")  # real team, tagged with the invoice
+    tagged["invoice_id"] = "inv-open"
+    legacy = _enrollment("u2", "teamB", "3")  # real team, untagged, older invoice
+    own = _enrollment("u4", "u4", "9")  # own workspace is personal: not counted
+    settled = _enrollment("u1", "teamA", "6")
     settled["invoice_id"] = "inv-open"
     settled["paid_at"] = datetime(2026, 3, 25)
-    on_paid = _enrollment("u3", "u3", "4")
+    on_paid = _enrollment("u3", "teamC", "4")
     on_paid["invoice_id"] = "inv-paid"
-    db["enrollment"].insert_many([own, settled, on_paid, _enrollment("u1", None, "1")])
+    db["enrollment"].insert_many([tagged, legacy, own, settled, on_paid])
     before = {n: list(db[n].find()) for n in ("enrollment", "invoice")}
 
     result = count_double_billed(db)
 
-    assert result["candidate_invoices"] == 0  # no team invoice exists
-    assert result["own_workspace_open_invoices"] == 1
-    assert result["own_workspace_users"] == 1
-    assert result["own_workspace_coins_upper_bound"] == Decimal(4)
+    assert result["team_debt_in_open_personal_invoices"] == 2
+    assert result["team_debt_in_open_personal_invoices_users"] == 2
+    assert result["team_debt_coins_upper_bound"] == Decimal(7)
     result.pop("_candidates")  # internal; main() prints only the counts
-    assert "u1" not in str(result)
+    assert not any(user in str(result) for user in ("u1", "u2", "u3", "u4"))
     assert {n: list(db[n].find()) for n in before} == before

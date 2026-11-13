@@ -38,6 +38,20 @@ def jalali_period(reference: datetime) -> tuple[str, int]:
     return f"{jalali.year:04d}/{jalali.month:02d}", jalali.day
 
 
+def _scope_workspace(enrollment: Enrollment) -> str | None:
+    """
+    The workspace that decides which invoice scope bills ``enrollment``.
+
+    Empty and the user's own workspace (``workspace_id == user_id``) are the
+    personal workspace, as in ``resolve_billing_scope``: they return None.
+    Only a real team workspace is returned.
+    """
+    workspace_id = enrollment.workspace_id
+    if not workspace_id or workspace_id == enrollment.user_id:
+        return None
+    return workspace_id
+
+
 def _scope_query(scope: _DebtScope) -> dict[str, object]:
     query: dict[str, object] = {
         "tenant_id": scope.tenant_id,
@@ -51,7 +65,7 @@ def _scope_query(scope: _DebtScope) -> dict[str, object]:
     else:
         # Personal debt only: a member's team debt belongs to the team's scope.
         query["user_id"] = scope.user_id
-        query["workspace_id"] = {"$in": [None, ""]}
+        query["workspace_id"] = {"$in": [None, "", scope.user_id]}
     return query
 
 
@@ -68,10 +82,9 @@ async def _debt_scopes(tenant_id: str | None) -> list[_DebtScope]:
     enrollments = await Enrollment.find(query).sort([("created_at", 1)]).to_list()
     scopes: dict[tuple[str, str, str], _DebtScope] = {}
     for enrollment in enrollments:
-        # An empty workspace id is personal, the same as none. The key names
-        # the kind, so a workspace id equal to a user id (the personal
-        # workspace) is not mistaken for that user's personal scope.
-        workspace_id = enrollment.workspace_id or None
+        # Empty and own-workspace ids are personal. The key names the kind, so
+        # a team id can never collide with a user id.
+        workspace_id = _scope_workspace(enrollment)
         scope_key = (
             (enrollment.tenant_id, "workspace", workspace_id)
             if workspace_id
@@ -92,8 +105,9 @@ def _invoice_scope_query(scope: _DebtScope) -> dict[str, object]:
     return {
         "tenant_id": scope.tenant_id,
         "user_id": scope.user_id,
-        # Invoices issued with an empty workspace id are personal ones too.
-        "workspace_id": scope.workspace_id or {"$in": [None, ""]},
+        # Invoices issued with an empty workspace id, or under the user's own
+        # workspace id, are personal ones too.
+        "workspace_id": scope.workspace_id or {"$in": [None, "", scope.user_id]},
         "asset": "coin",
         "is_deleted": False,
     }
@@ -205,7 +219,7 @@ async def issue_monthly_invoices(
             and enrollment.invoice_id not in open_ids
             # debt_by_enrollment reads a member's whole debt when no workspace
             # is given, team debt included; the team's own scope bills that.
-            and (enrollment.workspace_id or None) == scope.workspace_id
+            and _scope_workspace(enrollment) == scope.workspace_id
         ]
         debt = sum((debt for _, debt in unbilled), Decimal(0))
         if debt <= 0:

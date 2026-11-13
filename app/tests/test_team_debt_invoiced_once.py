@@ -201,27 +201,25 @@ async def test_debt_with_an_empty_workspace_id_is_billed_as_personal(
 
 
 @pytest.mark.asyncio
-async def test_personal_workspace_equal_to_user_id_is_not_dropped(
+async def test_own_workspace_debt_stays_on_the_personal_invoice(
     tenant_id: str,
 ) -> None:
-    # billing_scope.py treats workspace_id == user_id as the personal workspace.
-    # Personal debt seen first must not hide it (they shared one scope key).
+    # billing_scope.py: workspace_id == user_id is the personal workspace.
     user = f"user-{uuid4()}"
     await _borrow(tenant_id, user, "1")
     await _borrow(tenant_id, user, "4", workspace=user)
 
     await issue_monthly_invoices(reference=REFERENCE, tenant_id=tenant_id, force=True)
     again = await issue_monthly_invoices(
-        reference=REFERENCE, tenant_id=tenant_id, force=True
+        reference=NEXT_MONTH, tenant_id=tenant_id, force=True
     )
 
     assert again["issued"] == 0
-    invoices = await _invoices(tenant_id)
-    assert _billed(invoices) == {None: Decimal(1), user: Decimal(4)}
+    assert _billed(await _invoices(tenant_id)) == {None: Decimal(5)}
 
 
 @pytest.mark.asyncio
-async def test_personal_workspace_first_does_not_hide_personal_debt(
+async def test_own_workspace_debt_first_is_one_personal_invoice(
     tenant_id: str,
 ) -> None:
     user = f"user-{uuid4()}"
@@ -230,7 +228,23 @@ async def test_personal_workspace_first_does_not_hide_personal_debt(
 
     await issue_monthly_invoices(reference=REFERENCE, tenant_id=tenant_id, force=True)
 
-    assert _billed(await _invoices(tenant_id)) == {None: Decimal(1), user: Decimal(4)}
+    assert _billed(await _invoices(tenant_id)) == {None: Decimal(5)}
+
+
+@pytest.mark.asyncio
+async def test_team_own_workspace_and_personal_debt_make_two_invoices(
+    tenant_id: str,
+) -> None:
+    user, team = f"user-{uuid4()}", f"ws-{uuid4()}"
+    await _borrow(tenant_id, user, "3", workspace=team)
+    await _borrow(tenant_id, user, "4", workspace=user)
+    await _borrow(tenant_id, user, "1")
+    await _borrow(tenant_id, user, "2", workspace="")
+
+    await issue_monthly_invoices(reference=REFERENCE, tenant_id=tenant_id, force=True)
+    await issue_monthly_invoices(reference=NEXT_MONTH, tenant_id=tenant_id, force=True)
+
+    assert _billed(await _invoices(tenant_id)) == {team: Decimal(3), None: Decimal(7)}
 
 
 @pytest.mark.asyncio
@@ -253,7 +267,7 @@ async def test_personal_only_debt_is_billed_in_full_as_before(
 
 
 async def _open_personal_invoice_covering_both(
-    tenant: str, user: str, invoice_workspace: str | None
+    tenant: str, user: str, invoice_workspace: str | None, *, tagged: bool = True
 ) -> Invoice:
     """An invoice issued before the scopes were split: 1 personal + 4 own-workspace."""
     await _borrow(tenant, user, "1")
@@ -267,19 +281,23 @@ async def _open_personal_invoice_covering_both(
         irr_amount=Decimal(5000),
         due_date=datetime(2026, 4, 1),
     ).save()
-    await Enrollment.find({"tenant_id": tenant, "user_id": user}).update_many({
-        "$set": {"invoice_id": invoice.uid}
-    })
+    if tagged:
+        await Enrollment.find({"tenant_id": tenant, "user_id": user}).update_many({
+            "$set": {"invoice_id": invoice.uid}
+        })
     return invoice
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tagged", [True, False])
 @pytest.mark.parametrize("invoice_workspace", [None, ""])
 async def test_debt_on_an_open_invoice_of_another_scope_is_not_billed_again(
-    tenant_id: str, invoice_workspace: str | None
+    tenant_id: str, invoice_workspace: str | None, tagged: bool
 ) -> None:
     user = f"user-{uuid4()}"
-    old = await _open_personal_invoice_covering_both(tenant_id, user, invoice_workspace)
+    old = await _open_personal_invoice_covering_both(
+        tenant_id, user, invoice_workspace, tagged=tagged
+    )
 
     result = await issue_monthly_invoices(
         reference=NEXT_MONTH, tenant_id=tenant_id, force=True
@@ -309,3 +327,33 @@ async def test_debt_settled_by_a_paid_invoice_is_not_billed_again(
 
     assert result["issued"] == 0
     assert [i.uid for i in await _invoices(tenant_id)] == [old.uid]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [InvoiceStatus.void, InvoiceStatus.paid])
+async def test_unsettled_debt_on_a_closed_invoice_is_billed_anew(
+    tenant_id: str, status: InvoiceStatus
+) -> None:
+    # Unchanged rule: debt tagged with an invoice that is no longer open but is
+    # still unpaid goes on a new invoice, so it never stays without one.
+    user = f"user-{uuid4()}"
+    await _borrow(tenant_id, user, "2")
+    closed = await Invoice(
+        tenant_id=tenant_id,
+        user_id=user,
+        period_jalali="1405/01",
+        coin_amount=Decimal(2),
+        irr_amount=Decimal(2000),
+        due_date=datetime(2026, 4, 1),
+        status=status,
+    ).save()
+    await Enrollment.find({"tenant_id": tenant_id}).update_many({
+        "$set": {"invoice_id": closed.uid}
+    })
+
+    result = await issue_monthly_invoices(
+        reference=NEXT_MONTH, tenant_id=tenant_id, force=True
+    )
+
+    assert result["issued"] == 1
+    assert sorted(i.coin_amount for i in await _invoices(tenant_id)) == [2, 2]

@@ -32,6 +32,7 @@ import hashlib
 import os
 import sys
 from collections import defaultdict
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
@@ -46,36 +47,55 @@ def _has_workspace(doc: dict) -> bool:
     return bool(doc.get("workspace_id"))
 
 
-def _own_workspace_on_open_personal_invoices(
+def _team_debt_in_open_personal_invoices(
     db: Any, scope: dict[str, Any], invoices: list[dict]
 ) -> list[dict[str, Any]]:
     """
-    Unpaid own-workspace debt (workspace_id == user_id) linked to an open
-    personal invoice. No team invoice or matching period is needed: after the
-    scopes were split such debt would be billed again on its own invoice.
+    Unpaid real-team debt that sits inside an open personal invoice.
+
+    Real team = a workspace id that is not empty and not the user's own id
+    (own workspace is personal debt and is billed on the personal invoice).
+    Inside = tagged with that open personal invoice, or untagged and created
+    before the member's latest open personal invoice (the old attach rule).
+    This is the original double billing, needing no team invoice or period.
     """
-    open_personal = {
-        (i["tenant_id"], i["uid"]): i
-        for i in invoices
-        if i.get("uid") and i.get("status") == "pending" and not _has_workspace(i)
-    }
+    open_personal: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for invoice in invoices:
+        workspace = invoice.get("workspace_id")
+        if invoice.get("status") == "pending" and (
+            not workspace or workspace == invoice["user_id"]
+        ):
+            open_personal[invoice["tenant_id"], invoice["user_id"]].append(invoice)
+
     quota: dict[tuple[str, str, str], Decimal] = defaultdict(Decimal)
+    owner: dict[tuple[str, str, str], dict] = {}
     for enrollment in db["enrollment"].find({
         **scope,
         "acquisition_type": "borrowed",
         "paid_at": {"$in": [None, False]},
-        "invoice_id": {"$nin": [None, ""]},
         "bundles.asset": "coin",
     }):
         workspace = enrollment.get("workspace_id")
-        key = (enrollment["tenant_id"], enrollment.get("invoice_id"))
-        if (
-            not workspace
-            or workspace != enrollment["user_id"]
-            or key not in open_personal
-        ):
+        user = enrollment["user_id"]
+        if not workspace or workspace == user:
             continue
-        quota[*key, enrollment["user_id"]] += sum(
+        mine = open_personal.get((enrollment["tenant_id"], user), [])
+        tag = enrollment.get("invoice_id")
+        invoice = next((i for i in mine if tag and i.get("uid") == tag), None)
+        if invoice is None and not tag and mine:
+            latest = max(mine, key=lambda i: i.get("created_at") or datetime.min)
+            created = enrollment.get("created_at")
+            if (
+                created is None
+                or latest.get("created_at") is None
+                or (created <= latest["created_at"])
+            ):
+                invoice = latest
+        if invoice is None:
+            continue
+        key = (enrollment["tenant_id"], user, invoice.get("uid") or "")
+        owner[key] = invoice
+        quota[key] += sum(
             (
                 _dec(b.get("quota"))
                 for b in enrollment.get("bundles", [])
@@ -89,10 +109,10 @@ def _own_workspace_on_open_personal_invoices(
             "user_id": user,
             "invoice": (tenant, invoice_uid),
             "coins_upper_bound": min(
-                value, _dec(open_personal[tenant, invoice_uid].get("coin_amount"))
+                value, _dec(owner[tenant, user, invoice_uid].get("coin_amount"))
             ),
         }
-        for (tenant, invoice_uid, user), value in quota.items()
+        for (tenant, user, invoice_uid), value in quota.items()
     ]
 
 
@@ -165,7 +185,7 @@ def count_double_billed(db: Any, tenant_id: str | None = None) -> dict[str, Any]
                 "coins_upper_bound": min(bound, _dec(invoice.get("coin_amount"))),
             })
 
-    own = _own_workspace_on_open_personal_invoices(db, scope, invoices)
+    own = _team_debt_in_open_personal_invoices(db, scope, invoices)
 
     paid = [c for c in candidates if c["status"] == "paid"]
     return {
@@ -179,9 +199,11 @@ def count_double_billed(db: Any, tenant_id: str | None = None) -> dict[str, Any]
         "paid_coins_upper_bound": sum(
             (c["coins_upper_bound"] for c in paid), Decimal(0)
         ),
-        "own_workspace_open_invoices": len({o["invoice"] for o in own}),
-        "own_workspace_users": len({(o["tenant_id"], o["user_id"]) for o in own}),
-        "own_workspace_coins_upper_bound": sum(
+        "team_debt_in_open_personal_invoices": len({o["invoice"] for o in own}),
+        "team_debt_in_open_personal_invoices_users": len({
+            (o["tenant_id"], o["user_id"]) for o in own
+        }),
+        "team_debt_coins_upper_bound": sum(
             (o["coins_upper_bound"] for o in own), Decimal(0)
         ),
         "_candidates": candidates + own,
