@@ -121,7 +121,12 @@ async def test_an_unfinished_item_is_found_outside_the_date_window(
     )
     assert repair_refunds.exit_code(dry) == 1  # listed, not forgotten
     done = await repair_refunds.run(
-        days=30, tenant_id=tenant, apply=True, now=later, emit=lambda _: None
+        days=30,
+        tenant_id=tenant,
+        apply=True,
+        invoices_paused=True,
+        now=later,
+        emit=lambda _: None,
     )
 
     item = await RefundRepairItem.find_one({"reversal": reversal.uid})

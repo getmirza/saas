@@ -54,6 +54,14 @@ A ``clear_debt`` also needs the reversal to be the latest usage on the entry
 (otherwise a later usage already built on its leftover; repairing would rewrite
 history).
 
+``--invoices-paused`` is an operational gate: the operator states that the
+invoice scheduler is off and drained; the script cannot verify it, and
+``run(apply=True)`` refuses unless ``invoices_paused=True`` is passed. Besides
+the pause, each item holds the user, entry and workspace locks that invoice runs
+also take, so an invoice run for that scope waits while an item is written. That
+guarantee has one limit: the lock is a 15 s lease with no renewal or fencing
+(known weakness, Trello card 61).
+
 Run it only on saas 0.1.20 or later (invoice runs hold the same scope lock) and
 with the invoice scheduler paused and drained (INVOICE_SCHEDULER_ENABLED=false,
 restart, no run in progress): ``--invoices-paused`` states that this was done.
@@ -101,6 +109,21 @@ UNVERIFIED = "unverified"
 CLEAR_DEBT = "clear_debt"
 WALLET = "wallet"
 ACTIVE_PACK = "active_pack"
+
+
+PRE_FLIGHT = """\
+============================ APPLY MODE: PRE-FLIGHT ============================
+This run WRITES: wallet packs, correction usages, closed credit entries.
+The operator confirms, by passing --invoices-paused, that ALL of these are true
+(the script cannot check them):
+  1. saas 0.1.20 or later is deployed (invoice runs take the same scope lock).
+  2. INVOICE_SCHEDULER_ENABLED=false, saas restarted, no invoice run in progress.
+  3. The dry run was read and the owner approved its totals.
+Limit: the per-scope usage lock is a 15 s lease without renewal (known weakness,
+Trello card 61); a very slow step could overlap an invoice run, hence the pause.
+Re-run until the exit code is 0 (a non-zero exit means unfinished items).
+================================================================================
+"""
 
 
 def repair_key(reversal: Usage, entry_id: str) -> str:
@@ -218,6 +241,9 @@ def _decide_kind(
         # Rule 2: already paid, the coins go to the wallet.
         kind = WALLET
         row["wallet_coins"] = str(missing)
+        if entry.invoice_id:
+            # Rule 2 wins: a paid charge goes to the wallet. Its invoice stays.
+            row["note"] = "paid, invoiced: invoice untouched"
     else:
         corrected, unreturned = give_back(after, entry, asset, missing)
         row |= {
@@ -257,7 +283,11 @@ async def _marker(reversal: Usage, entry_id: str) -> RefundRepairItem | None:
 def _plan_row(item: RefundRepairItem) -> dict:
     """The row a marker stands for (its plan, state and kind)."""
     return {
-        **{k: v for k, v in item.plan.items() if not k.startswith("_")},
+        **{
+            k: v
+            for k, v in item.plan.items()
+            if not k.startswith("_") and k != "run_id"
+        },
         "kind": item.kind,
         "state": item.state,
     }
@@ -310,7 +340,10 @@ async def _assess_new(
         return moved
 
     usages = await _usages_on(entry_id)
-    order = [u.uid for u in usages]
+    # This item's own correction (``:r1``, ``:fb`` too) is not a "later usage":
+    # it must not stop the item from being finished.
+    own = repair_key(reversal, entry_id)
+    order = [u.uid for u in usages if not (u.idempotency_key or "").startswith(own)]
     if reversal.uid not in order:
         return {**row, "action": "owner_decision", "why": "reversal_not_found"}
     before = next(
@@ -725,7 +758,8 @@ async def _unfinished(
     if tenant_id:
         query["tenant_id"] = tenant_id
     found = []
-    for item in await RefundRepairItem.find(query).to_list():
+    items = await RefundRepairItem.find(query).sort([("key", 1)]).to_list()
+    for item in items:
         reversal = await Usage.find_one({"uid": item.reversal})
         consumption = next(
             (c for c in reversal.consumptions if c.enrollment_id == item.entry), None
@@ -735,15 +769,44 @@ async def _unfinished(
     return found
 
 
+def _bucket_key(row: dict) -> str:
+    """The summary bucket of one emitted row."""
+    if row.get("applied") is True:
+        return "repaired" if row.get("verified") else "repaired_unverified"
+    detail = row.get("why") or (
+        row.get("state") if row["action"] == RESUME else row.get("kind")
+    )
+    return row["action"] + (f":{detail}" if detail else "")
+
+
+class InvoicesNotPausedError(RuntimeError):
+    """``run(apply=True)`` was called without the operator's pause confirmation."""
+
+
 async def run(
     *,
     days: int,
     tenant_id: str | None = None,
     apply: bool = False,
+    invoices_paused: bool = False,
     emit: Callable[[dict], None] | None = None,
     now: datetime | None = None,
 ) -> dict:
-    """Assess (and with ``apply``, repair) reversals of the last ``days``."""
+    """
+    Assess (and with ``apply``, repair) reversals of the last ``days``.
+
+    ``apply`` needs ``invoices_paused=True``: the operator's statement that the
+    invoice scheduler is off and drained. The code cannot check it.
+
+    The emitted rows and the summary are canonical: stable order and keys, no
+    ids or times of this execution, so two dry runs on unchanged data (and the
+    same ``now``) are identical. Execution metadata is in ``summary["run"]``
+    (and, in apply mode, in a last separate line).
+    """
+    if apply and not invoices_paused:
+        raise InvoicesNotPausedError(
+            "apply needs invoices_paused=True: pause and drain invoice runs first"
+        )
     emit = emit or _print_line
     run_id = uuid.uuid4().hex
     since = (now or datetime.now()) - timedelta(days=days)
@@ -755,7 +818,6 @@ async def run(
     if tenant_id:
         query["tenant_id"] = tenant_id
     summary: dict = {
-        "run_id": run_id,
         "mode": "apply" if apply else "dry_run",
         "since": since.isoformat(),
         "tenant_id": tenant_id,
@@ -769,23 +831,14 @@ async def run(
         if apply and row["action"] in {REPAIR, RESUME}:
             row = await _apply(reversal, consumption.enrollment_id, run_id)
         row = {k: v for k, v in row.items() if not k.startswith("_")}
-        key = row["action"] + (
-            f":{row['why']}"
-            if row.get("why")
-            else f":{row['state']}"
-            if row["action"] == RESUME
-            else f":{row['kind']}"
-            if row.get("kind")
-            else ""
-        )
-        if row.get("applied") is True:
-            key = "repaired" if row.get("verified") else "repaired_unverified"
+        key = _bucket_key(row)
         bucket = totals.setdefault(key, {"count": 0, "coins": Decimal(0)})
         bucket["count"] += 1
         bucket["coins"] += Decimal(row.get("missing", "0"))
-        emit({"run_id": run_id, **row})
+        emit(row)
 
-    for reversal in await Usage.find(query).sort([("created_at", 1)]).to_list():
+    found = await Usage.find(query).sort([("created_at", 1), ("uid", 1)]).to_list()
+    for reversal in found:
         for consumption in reversal.consumptions:
             await handle(reversal, consumption)
     # An item started earlier and left unfinished is found whatever its date:
@@ -796,12 +849,15 @@ async def run(
     summary["totals"] = {
         k: {"count": v["count"], "coins": str(v["coins"])} for k, v in totals.items()
     }
-    emit({"run_id": run_id, "summary": summary})
+    emit({"summary": summary})
+    summary = {**summary, "run": {"run_id": run_id, "mode": summary["mode"]}}
+    if apply:
+        emit({"run": summary["run"]})
     return summary
 
 
 def _print_line(row: dict) -> None:
-    sys.stdout.write(json.dumps(row) + "\n")
+    sys.stdout.write(json.dumps(row, sort_keys=True) + "\n")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -818,13 +874,21 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
+    if args.apply:
+        sys.stderr.write(PRE_FLIGHT)
+
     async def _main() -> dict:
         from fastapi_mongo_base.core.db import init_mongo_db
 
         from server.config import Settings
 
         await init_mongo_db(Settings())
-        return await run(days=args.days, tenant_id=args.tenant, apply=args.apply)
+        return await run(
+            days=args.days,
+            tenant_id=args.tenant,
+            apply=args.apply,
+            invoices_paused=args.invoices_paused,
+        )
 
     return exit_code(asyncio.run(_main()))
 

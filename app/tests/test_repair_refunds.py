@@ -59,9 +59,13 @@ async def _old_reversal(usage: Usage) -> Usage:
 async def _run(tenant_id: str, *, apply: bool = False) -> tuple[list[dict], dict]:
     rows: list[dict] = []
     summary = await repair_refunds.run(
-        days=30, tenant_id=tenant_id, apply=apply, emit=rows.append
+        days=30,
+        tenant_id=tenant_id,
+        apply=apply,
+        invoices_paused=apply,
+        emit=rows.append,
     )
-    return [r for r in rows if "summary" not in r], summary
+    return [r for r in rows if "summary" not in r and "run" not in r], summary
 
 
 @pytest.mark.asyncio
