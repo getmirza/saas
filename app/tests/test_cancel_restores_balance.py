@@ -551,3 +551,18 @@ async def test_an_unpaid_debt_past_its_due_date_still_blocks(tenant: str) -> Non
     snap = await build_billing_snapshot(tenant_id=tenant, asset="coin", user_id=USER)
 
     assert snap.overdue is True
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_past_due_entry_does_not_block(tenant: str) -> None:
+    deleted = await _charge(tenant, "5", 95211)
+    await _charge(tenant, "2", 95212)
+    entry = await Enrollment.find_one({"uid": deleted.consumptions[0].enrollment_id})
+    await entry.set({
+        "due_date": datetime.now() - timedelta(days=1),
+        "is_deleted": True,
+    })
+
+    snap = await build_billing_snapshot(tenant_id=tenant, asset="coin", user_id=USER)
+
+    assert (snap.outstanding_debt, snap.overdue) == (Decimal(2), False)

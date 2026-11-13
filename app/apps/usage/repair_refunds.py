@@ -196,10 +196,15 @@ async def _apply(reversal: Usage, entry_id: str, run_id: str) -> dict:
         except DuplicateKeyError:
             return {**row, "applied": False, "why": "already_repaired"}
         await close_credit_entry(entry)
-        # The save wrote its leftover through to the cache with a newer
-        # timestamp, so an older fill cannot replace it; read back to check.
+        # Checked in the database (the source of truth) and as the product
+        # reads it (cache first): a failed cache write leaves the old leftover
+        # cached until its expiry, so that reads as "repaired_unverified".
+        want = Decimal(row["leftover_after_repair"])
+        stored = (await Usage.get_latest_leftovers([entry_id]))[entry_id][1]
         seen = (await Enrollment.get_leftover_bundles_map([entry]))[entry_id]
-        verified = _quota(seen, fresh.asset) == Decimal(row["leftover_after_repair"])
+        verified = (
+            _quota(stored, fresh.asset) == want and _quota(seen, fresh.asset) == want
+        )
         return {**row, "applied": True, "repair_usage": fix.uid, "verified": verified}
 
 

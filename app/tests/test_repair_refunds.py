@@ -1,5 +1,6 @@
 """The one-time repair of refunds that gave nothing back (apps.usage.repair_refunds)."""
 
+import asyncio
 from decimal import Decimal
 
 import httpx
@@ -200,3 +201,29 @@ async def test_an_old_double_credit_is_reported_not_hidden(tenant: str) -> None:
         "over_credited",
         Decimal(-3),
     )
+
+
+@pytest.mark.asyncio
+async def test_a_stale_cached_leftover_is_reported_as_unverified(
+    tenant: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed cache write must not pass the read-back check."""
+    from apps.enrollment import leftover_cache
+
+    usage = await _charge(tenant, "4.5", 95309)
+    await _old_reversal(usage)
+    entry_id = usage.consumptions[0].enrollment_id
+    await Enrollment.get_leftover_bundles_map([
+        await Enrollment.find_one({"uid": entry_id})
+    ])  # the old leftover is now cached
+
+    async def failing_write(entries: dict) -> None:
+        await asyncio.sleep(0)  # the write is lost, like a Redis error
+
+    monkeypatch.setattr(leftover_cache, "set_many", failing_write)
+
+    rows, summary = await _run(tenant, apply=True)
+
+    [row] = [r for r in rows if r["charge"] == usage.uid]
+    assert (row["applied"], row["verified"]) == (True, False)
+    assert summary["totals"]["repaired_unverified"]["count"] == 1

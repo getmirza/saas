@@ -143,9 +143,13 @@ async def debt_by_enrollment(
 async def _overdue_debt_exists(
     tenant_id: str, user_id: str | None, workspace_id: str | None
 ) -> bool:
-    overdue = await Enrollment.overdue_enrollments(
-        tenant_id, user_id, workspace_id=workspace_id
-    )
+    overdue = [
+        enrollment
+        for enrollment in await Enrollment.overdue_enrollments(
+            tenant_id, user_id, workspace_id=workspace_id
+        )
+        if not enrollment.is_deleted
+    ]
     leftovers = await Enrollment.get_leftover_bundles_map(overdue)
     for enrollment in overdue:
         for asset in {bundle.asset for bundle in enrollment.bundles}:
