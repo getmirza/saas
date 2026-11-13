@@ -9,6 +9,8 @@ from pymongo.errors import DuplicateKeyError
 from usso import UserData
 
 from apps.config.models import Configuration
+from apps.enrollment import leftover_cache
+from apps.enrollment.models import Enrollment
 from utils.access import own_ids, require_own_or_scope, require_scope
 from utils.not_found import NotFoundIs404Mixin
 
@@ -252,8 +254,20 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
         )
         if item.workspace_id:
             lock_keys.add(f"{user.tenant_id}:workspace:{item.workspace_id}")
+        # A usage can draw from a pack of another billing owner (a personal
+        # usage from a team pack the user bought). If that pack expired, the
+        # refund goes to a pack of THAT owner, so its scope is locked as well.
+        sources = await Enrollment.find({
+            "uid": {"$in": [c.enrollment_id for c in item.consumptions]}
+        }).to_list()
+        for source in sources:
+            lock_keys |= await usage_lock.keys_for(
+                user.tenant_id, source.user_id, source.workspace_id, item.asset
+            )
+            if source.workspace_id:
+                lock_keys.add(f"{user.tenant_id}:workspace:{source.workspace_id}")
         async with usage_lock.hold(lock_keys):
-            return await self._reverse(user, item, cancel_key, cancelled_by)
+            return await self._reverse(user, item, cancel_key, cancelled_by, lock_keys)
 
     @staticmethod
     async def _reverse(
@@ -261,6 +275,7 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
         item: Usage,
         cancel_key: str,
         cancelled_by: tuple[str, str],
+        lock_keys: set[str] | None = None,
     ) -> Usage:
         existing = await Usage.find_one({
             "tenant_id": user.tenant_id,
@@ -271,12 +286,15 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             # A crash after the reversal was saved but before its leftover
             # reached the cache is repaired here: publishing again is safe
             # (an older write never replaces a newer one).
-            await existing.write_through_leftover_cache()
+            await _publish_or_fail(existing)
             return existing
 
         try:
             plan = await plan_reversal(
-                tenant_id=user.tenant_id, item=item, cancel_key=cancel_key
+                tenant_id=user.tenant_id,
+                item=item,
+                cancel_key=cancel_key,
+                lockable=lock_keys,
             )
         except RefundConflictError as error:
             raise BaseHTTPException(
@@ -310,6 +328,11 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             consumptions=cancel_consumptions,
             idempotency_key=cancel_key,
         )
+        # Cleared BEFORE the write: whatever stale value Redis holds for these
+        # entries must not outlive the reversal. If Redis cannot be reached
+        # nothing has been written yet, so the client simply retries.
+        if not await leftover_cache.invalidate(list(plan.lines)):
+            raise _cache_unavailable()
         try:
             await cancel_item.save()
         except DuplicateKeyError:
@@ -319,10 +342,36 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
                 "is_deleted": False,
             })
             if existing:
-                await existing.write_through_leftover_cache()
+                await _publish_or_fail(existing)
                 return existing
             raise
+        await _publish_or_fail(cancel_item)
         return cancel_item
+
+
+def _cache_unavailable() -> BaseHTTPException:
+    return BaseHTTPException(
+        status_code=503,
+        error_code="cache_unavailable",
+        message="The balance cache could not be updated; retry the same request",
+    )
+
+
+async def _publish_or_fail(reversal: Usage) -> None:
+    """
+    Make Redis agree with a saved reversal, or fail so the client retries.
+
+    The write-through of the save may have been skipped (crash) or failed
+    (Redis error, swallowed). Publishing is idempotent (an older write never
+    replaces a newer one); if Redis still cannot be written, its entries are
+    removed so readers use the database; if that fails too the request fails
+    (503) instead of leaving a stale balance for the cache lifetime. The
+    reversal is already saved, so the retry only repeats this step.
+    """
+    if await leftover_cache.set_many(reversal.leftover_cache_entries()):
+        return
+    if not await leftover_cache.invalidate(list(reversal.leftover_cache_entries())):
+        raise _cache_unavailable()
 
 
 router = UsageRouter().router

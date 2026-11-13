@@ -22,7 +22,7 @@ import pytest
 from apps.billing.invoice_models import Invoice
 from apps.billing.invoice_services import issue_monthly_invoices
 from apps.enrollment.models import Enrollment
-from apps.enrollment.schemas import AcquisitionType
+from apps.enrollment.schemas import AcquisitionType, Bundle
 from apps.usage import refunds
 from apps.usage.models import Usage
 from tests.conftest import uid
@@ -622,3 +622,310 @@ async def test_a_crash_after_the_reversal_is_saved_is_repaired_by_the_retry(
     await _cancel(authenticated_client, usage)
 
     assert (await _snapshot(tenant))[1] == Decimal(0)
+
+
+# --------------------------------------------------- sixth review: cache, scope
+
+
+async def _left_db(pack_uid: str) -> Decimal:
+    """Leftover from MongoDB only (latest usage), ignoring the Redis cache."""
+    latest = await Usage.get_latest_leftovers([pack_uid])
+    if pack_uid in latest:
+        return sum((b.quota for b in latest[pack_uid][1]), Decimal(0))
+    fresh = await Enrollment.find_one({"uid": pack_uid})
+    return sum((b.quota for b in fresh.bundles), Decimal(0))
+
+
+@pytest.mark.asyncio
+async def test_a_crash_before_the_cache_write_cannot_make_a_new_spend_stale(
+    authenticated_client: httpx.AsyncClient,
+    tenant: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pack 10, spend 4, cancel dies after the DB write, spend 1, retry: 9."""
+    from apps.enrollment import leftover_cache
+    from apps.usage.services import create_usage
+
+    pack = await _pack(tenant, "10")
+    spent = await _charge(tenant, "4", 98201)
+    await _leftover(pack)  # warm the cache with the lower balance (6)
+    original = leftover_cache.set_many
+
+    async def crash(entries: dict) -> bool:
+        bundles = entries.get(pack.uid, (0, None))[1]
+        if bundles and bundles[0].quota == Decimal(10):
+            raise RuntimeError("died before the cache write")
+        return await original(entries)
+
+    with monkeypatch.context() as m:
+        m.setattr(leftover_cache, "set_many", crash)
+        with pytest.raises(RuntimeError):
+            await _cancel(authenticated_client, spent)
+    assert await _left_db(pack.uid) == Decimal(10)  # the reversal is in MongoDB
+
+    again = await create_usage(
+        tenant_id=tenant,
+        user_id=USER,
+        asset="coin",
+        amount=Decimal(1),
+        borrow=False,
+        idempotency_key=uid(98202),
+    )
+    await again.save()
+    await _cancel(authenticated_client, spent)  # the retry
+
+    assert await _left_db(pack.uid) == Decimal(9)
+    assert await _leftover(pack) == Decimal(9)  # and the cache agrees
+
+
+@pytest.mark.asyncio
+async def test_a_redis_error_on_the_reversal_write_is_not_swallowed(
+    authenticated_client: httpx.AsyncClient,
+    tenant: str,
+    leftover_redis: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One Redis timeout on the write-through: the payment must see debt 0."""
+    from apps.billing.settlement import settle_borrowed_debt
+
+    usage = await _charge(tenant, "2", 98601)  # all on credit
+    await _leftover(
+        await Enrollment.find_one({"uid": usage.consumptions[0].enrollment_id})
+    )
+    real_pipeline = leftover_redis.pipeline
+    state = {"fail": False}
+
+    def flaky(*args: object, **kwargs: object) -> object:
+        if state["fail"]:
+            state["fail"] = False
+            raise ConnectionError("redis timeout")
+        return real_pipeline(*args, **kwargs)
+
+    monkeypatch.setattr(leftover_redis, "pipeline", flaky)
+    original_save = Usage.save
+
+    async def arm(self: Usage, *args: object, **kwargs: object) -> object:
+        if self.idempotency_key == f"cancel:{usage.uid}":
+            state["fail"] = True
+        return await original_save(self, *args, **kwargs)
+
+    monkeypatch.setattr(Usage, "save", arm)
+
+    response = await authenticated_client.post(f"/usages/{usage.uid}/cancel")
+
+    assert response.status_code in {200, 503}
+    if response.status_code == 503:  # retryable: the retry finishes the job
+        response = await authenticated_client.post(f"/usages/{usage.uid}/cancel")
+        assert response.status_code == 200
+    applied = await settle_borrowed_debt(
+        tenant_id=tenant, user_id=USER, asset="coin", amount=Decimal(2)
+    )
+    assert applied == Decimal(0)  # the refund already cleared the debt
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_fails_retryably_when_the_cache_cannot_be_cleared(
+    authenticated_client: httpx.AsyncClient,
+    tenant: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from apps.enrollment import leftover_cache
+
+    usage = await _charge(tenant, "2", 98602)
+
+    async def down(*args: object, **kwargs: object) -> bool:
+        await asyncio.sleep(0)
+        return False
+
+    with monkeypatch.context() as m:
+        m.setattr(leftover_cache, "invalidate", down)
+        before = await authenticated_client.post(f"/usages/{usage.uid}/cancel")
+    assert before.status_code == 503
+    assert await Usage.find_one({"idempotency_key": f"cancel:{usage.uid}"}) is None
+
+    with monkeypatch.context() as m:  # written, then Redis breaks completely
+        m.setattr(leftover_cache, "set_many", down)
+        m.setattr(leftover_cache, "invalidate", down)
+        original = leftover_cache.invalidate
+        calls = {"n": 0}
+
+        async def second_fails(ids: list[str]) -> bool:
+            await asyncio.sleep(0)
+            calls["n"] += 1
+            return calls["n"] == 1
+
+        m.setattr(leftover_cache, "invalidate", second_fails)
+        after = await authenticated_client.post(f"/usages/{usage.uid}/cancel")
+        del original
+    assert after.status_code == 503  # saved, but not published: ask to retry
+    assert await Usage.find_one({"idempotency_key": f"cancel:{usage.uid}"})
+
+    retry = await authenticated_client.post(f"/usages/{usage.uid}/cancel")
+    assert retry.status_code == 200
+    assert (await _snapshot(tenant))[1] == Decimal(0)
+
+
+@pytest.mark.asyncio
+async def test_a_refund_never_lands_on_the_transcribe_only_trial_pack(
+    authenticated_client: httpx.AsyncClient,
+    tenant: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    old = await _pack(tenant, "2", expire_at=datetime.now() + timedelta(hours=1))
+    usage = await _charge(tenant, "2", 98301)
+    await _expire(old)
+    trial = await _pack(tenant, "5", kind=AcquisitionType.trial)
+
+    with caplog.at_level(logging.WARNING, logger=refunds.__name__):
+        await _cancel(authenticated_client, usage)
+
+    assert await _leftover(trial) == Decimal(5)  # untouched
+    assert await _leftover(old) == Decimal(2)  # fallback: the original pack
+    assert any("no_active_pack" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_a_refund_goes_to_a_general_pack_not_the_trial(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    old = await _pack(tenant, "2", expire_at=datetime.now() + timedelta(hours=1))
+    usage = await _charge(tenant, "2", 98302)
+    await _expire(old)
+    trial = await _pack(
+        tenant,
+        "5",
+        kind=AcquisitionType.trial,
+        expire_at=datetime.now() + timedelta(hours=2),
+    )
+    general = await _pack(tenant, "1", expire_at=datetime.now() + timedelta(days=9))
+
+    await _cancel(authenticated_client, usage)
+
+    assert await _leftover(trial) == Decimal(5)
+    assert await _leftover(general) == Decimal(3)
+
+
+@pytest.mark.asyncio
+async def test_a_team_pack_target_is_locked_against_a_concurrent_spend(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    """
+    A personal usage drew from a team pack the user bought; on expiry the
+    refund goes to another member's team pack. A spend on that pack at the same
+    time must wait for the cancel, so neither change is lost.
+    """
+    from apps.usage.services import record_usage
+
+    team, member = uid(98477), uid(98478)
+    old = await _pack(
+        tenant, "2", workspace_id=team, expire_at=datetime.now() + timedelta(hours=1)
+    )
+    usage = await _charge(tenant, "2", 98401)  # personal context
+    assert usage.consumptions[0].enrollment_id == old.uid
+    await _expire(old)
+    target = Enrollment(
+        tenant_id=tenant,
+        user_id=member,
+        workspace_id=team,
+        status="active",
+        acquisition_type=AcquisitionType.gifted,
+        price=Decimal(0),
+        start_at=datetime.now() - timedelta(minutes=5),
+        expire_at=datetime.now() + timedelta(days=2),
+        bundles=[Bundle(asset="coin", quota=Decimal(5))],
+    )
+    await target.save()
+    started = asyncio.Event()
+    original = Usage.save
+
+    async def slow_reversal(self: Usage, *args: object, **kwargs: object) -> object:
+        if self.idempotency_key == f"cancel:{usage.uid}":
+            started.set()
+            await asyncio.sleep(0.4)  # the member's spend arrives meanwhile
+        return await original(self, *args, **kwargs)
+
+    async def member_spend() -> None:
+        await started.wait()
+        await record_usage(
+            tenant_id=tenant,
+            user_id=member,
+            asset="coin",
+            workspace_id=team,
+            amount=Decimal(3),
+            borrow=False,
+            idempotency_key=uid(98402),
+        )
+
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(Usage, "save", slow_reversal)
+        spend = asyncio.create_task(member_spend())
+        await _cancel(authenticated_client, usage)
+        await spend
+
+    assert await _left_db(target.uid) == Decimal(4)  # 5 + 2 refunded - 3 spent
+    await Enrollment.find({"tenant_id": tenant, "workspace_id": team}).delete()
+
+
+@pytest.mark.asyncio
+async def test_wallet_packs_do_not_raise_the_received_quota(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    from apps.billing.payment_history import _sum_received_in_range
+
+    async def received() -> Decimal:
+        return await _sum_received_in_range(
+            tenant_id=tenant,
+            asset="coin",
+            variant=None,
+            user_id=USER,
+            workspace_id=None,
+            start=datetime.now() - timedelta(days=1),
+            end=datetime.now() + timedelta(days=1),
+        )
+
+    usage = await _charge(tenant, "4", 98501)
+    await _settle(tenant, "4")
+    before = await received()
+
+    await _cancel(authenticated_client, usage)
+
+    assert await received() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["inactive", "deleted"])
+async def test_an_inactive_or_deleted_pack_is_treated_like_an_expired_one(
+    authenticated_client: httpx.AsyncClient,
+    tenant: str,
+    caplog: pytest.LogCaptureFixture,
+    how: str,
+) -> None:
+    old = await _pack(tenant, "2")
+    usage = await _charge(tenant, "2", 98701)
+    await old.set({"status": "inactive"} if how == "inactive" else {"is_deleted": True})
+    active = await _pack(tenant, "1")
+
+    await _cancel(authenticated_client, usage)
+
+    assert await _leftover(active) == Decimal(3)  # redirected, nothing hidden
+    await old.set({"is_deleted": False, "status": "active"})
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_pack_with_no_other_pack_warns(
+    authenticated_client: httpx.AsyncClient,
+    tenant: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    old = await _pack(tenant, "2")
+    usage = await _charge(tenant, "2", 98702)
+    await old.set({"is_deleted": True})
+
+    with caplog.at_level(logging.WARNING, logger=refunds.__name__):
+        response = await authenticated_client.post(f"/usages/{usage.uid}/cancel")
+
+    assert response.status_code == 200
+    meta = response.json()["meta_data"] or {}
+    assert old.uid in (meta.get("refund_no_active_pack") or [])
+    assert any("no_active_pack" in r.getMessage() for r in caplog.records)
+    await old.set({"is_deleted": False})

@@ -379,7 +379,9 @@ async def test_a_team_payment_waits_for_a_refund_in_progress(
     entry = usage.consumptions[0].enrollment_id
     reading = asyncio.Event()
     resume = asyncio.Event()
-    original = Enrollment.get_leftover_bundles
+    from apps.usage import refunds
+
+    original = refunds.leftover_db
 
     async def paused(enrollment: Enrollment) -> list[Bundle]:
         bundles = await original(enrollment)
@@ -388,7 +390,7 @@ async def test_a_team_payment_waits_for_a_refund_in_progress(
             await resume.wait()
         return bundles
 
-    monkeypatch.setattr(Enrollment, "get_leftover_bundles", paused)
+    monkeypatch.setattr(refunds, "leftover_db", paused)
     cancel = asyncio.create_task(_cancel(authenticated_client, usage), name="cancel")
     await asyncio.wait_for(reading.wait(), 2)
     paying = asyncio.create_task(

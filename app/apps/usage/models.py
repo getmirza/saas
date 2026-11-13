@@ -46,7 +46,6 @@ class Usage(UsageSchema, TenantUserEntity):
         # Return the first usage if it exists, otherwise return None
         return usages[0] if usages else None
 
-
     @classmethod
     async def get_latest_leftovers(
         cls, enrollment_ids: list[str]
@@ -80,17 +79,21 @@ class Usage(UsageSchema, TenantUserEntity):
         }
 
     # Must not be underscore-prefixed: Beanie/pydantic then never registers it.
-    @after_event(Insert, Save)
-    async def write_through_leftover_cache(self) -> None:
-        """Publish this usage's leftovers as soon as it is persisted."""
+    def leftover_cache_entries(self) -> dict:
+        """What this usage publishes: ``{enrollment_id: (usage_ts, bundles)}``."""
         ts = leftover_cache.usage_ts(self.created_at)
-        entries = {}
+        entries: dict = {}
         for consumption in self.consumptions:
             # First consumption wins, as in Enrollment.get_leftover_bundles.
             entries.setdefault(
                 consumption.enrollment_id, (ts, consumption.leftover_bundles)
             )
-        await leftover_cache.set_many(entries)
+        return entries
+
+    @after_event(Insert, Save)
+    async def write_through_leftover_cache(self) -> bool:
+        """Publish this usage's leftovers as soon as it is persisted."""
+        return await leftover_cache.set_many(self.leftover_cache_entries())
 
 
 def _plain(bundle: dict) -> dict:
