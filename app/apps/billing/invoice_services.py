@@ -17,6 +17,9 @@ from .invoice_schemas import InvoiceStatus
 TEHRAN: Final = pytz.timezone("Asia/Tehran")
 DEFAULT_COIN_UNIT_PRICE_IRR: Final = Decimal("1000")
 DEFAULT_INVOICE_DUE_DAYS: Final = 10
+# An invoice keeps the ids of the debt rows its amount was built from, saved in
+# the same write, so a run that stopped before tagging can be completed exactly.
+COVERED_IDS_KEY: Final = "enrollment_ids"
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,13 +171,78 @@ async def _attach_untagged_debt(scope: _DebtScope, latest_open: Invoice) -> None
     }).update_many({"$set": {"invoice_id": latest_open.uid}})
 
 
+def _covered_ids(invoice: Invoice) -> list[str]:
+    return list((invoice.meta_data or {}).get(COVERED_IDS_KEY) or [])
+
+
+async def _complete_interrupted_tagging(invoice: Invoice) -> None:
+    """
+    Tag exactly the debt rows an open invoice was built from.
+
+    A run saves the invoice, then tags its debt, in two writes. If the run
+    stopped between them, some or all rows are untagged. Whatever is tagged
+    already, those rows belong to this invoice, so they are tagged now and the
+    next run cannot bill them again. A row is left alone when it is tagged with
+    an open invoice or with a paid invoice newer than this one: it moved on
+    legitimately. A row tagged with a void, missing, or older paid invoice is
+    the debt this invoice replaced, so it is taken over.
+    """
+    ids = _covered_ids(invoice)
+    if not ids:
+        return
+    rows = await Enrollment.find({
+        "tenant_id": invoice.tenant_id,
+        "uid": {"$in": ids},
+        "is_deleted": False,
+        "paid_at": {"$in": [None, False]},
+    }).to_list()
+    holders = {
+        r.invoice_id for r in rows if r.invoice_id and r.invoice_id != invoice.uid
+    }
+    others = (
+        {
+            other.uid: other
+            for other in await Invoice.find({
+                "tenant_id": invoice.tenant_id,
+                "uid": {"$in": list(holders)},
+            }).to_list()
+        }
+        if holders
+        else {}
+    )
+
+    def takeable(row: Enrollment) -> bool:
+        tag = row.invoice_id
+        if not tag:
+            return True
+        if tag == invoice.uid:
+            return False
+        other = others.get(tag)
+        if other is None or other.is_deleted or other.status == InvoiceStatus.void:
+            return True
+        return (
+            other.status == InvoiceStatus.paid
+            and other.created_at <= invoice.created_at
+        )
+
+    todo = [row.uid for row in rows if takeable(row)]
+    if todo:
+        await _bill_debt_by_ids(todo, invoice.uid, invoice.due_date)
+
+
+async def _bill_debt_by_ids(
+    enrollment_ids: list[str], invoice_id: str, due_date: datetime
+) -> None:
+    await Enrollment.find({"uid": {"$in": enrollment_ids}}).update_many({
+        "$set": {"invoice_id": invoice_id, "due_date": due_date}
+    })
+
+
 async def _bill_debt(
     enrollment_ids: list[str], invoice_id: str, due_date: datetime
 ) -> None:
     """Tag the newly billed debt with its invoice and that invoice's due date."""
-    await Enrollment.find({"uid": {"$in": enrollment_ids}}).update_many(
-        {"$set": {"invoice_id": invoice_id, "due_date": due_date}}
-    )
+    await _bill_debt_by_ids(enrollment_ids, invoice_id, due_date)
 
 
 async def issue_monthly_invoices(
@@ -192,7 +260,10 @@ async def issue_monthly_invoices(
     configurations: dict[str, Configuration | None] = {}
     for scope in await _debt_scopes(tenant_id):
         open_invoices = await _open_invoices(scope)
-        if open_invoices:
+        for open_invoice in reversed(open_invoices):  # oldest first
+            await _complete_interrupted_tagging(open_invoice)
+        if open_invoices and not _covered_ids(open_invoices[0]):
+            # Issued before invoices kept their row ids.
             await _attach_untagged_debt(scope, open_invoices[0])
 
         business_key = {**_invoice_scope_query(scope), "period_jalali": period}
@@ -253,6 +324,7 @@ async def issue_monthly_invoices(
             coin_amount=debt,
             irr_amount=(debt * rate).quantize(Decimal("1")),
             due_date=due_date,
+            meta_data={COVERED_IDS_KEY: [enrollment.uid for enrollment, _ in unbilled]},
         ).save()
         await _bill_debt(
             [enrollment.uid for enrollment, _ in unbilled], invoice.uid, due_date

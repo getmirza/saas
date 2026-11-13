@@ -430,3 +430,154 @@ async def test_interrupted_personal_run_does_not_tag_team_debt(
     assert _billed(invoices) == {None: Decimal(7), team: Decimal(4)}
     personal = next(i for i in invoices if i.workspace_id is None)
     assert (await _tags(tenant_id))[f"{user}:{team}"] != personal.uid
+
+
+# --- Recovery after an interrupted run (invoice saved, debt not fully tagged) ---
+
+THIRD_MONTH = datetime(2026, 5, 21, 0, 5, tzinfo=UTC)  # 1405/03/01
+
+
+def _interrupt_tagging(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    """The next tagging stops: 'before' tags nothing, 'partial' tags the first row."""
+    from apps.billing import invoice_services
+
+    original = invoice_services._bill_debt
+
+    async def stop(ids: list[str], invoice_id: str, due_date: datetime) -> None:
+        if mode == "partial":
+            await original(ids[:1], invoice_id, due_date)
+        monkeypatch.undo()  # only this run is interrupted
+        raise RuntimeError("interrupted")
+
+    monkeypatch.setattr(invoice_services, "_bill_debt", stop)
+
+
+async def _run(tenant: str, reference: datetime) -> dict:
+    return await issue_monthly_invoices(
+        reference=reference, tenant_id=tenant, force=True
+    )
+
+
+async def _interrupted_run(
+    tenant: str, monkeypatch: pytest.MonkeyPatch, mode: str, reference: datetime
+) -> None:
+    _interrupt_tagging(monkeypatch, mode)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        await _run(tenant, reference)
+
+
+async def _assert_one_invoice_holds_all_debt(tenant: str, coins: str) -> None:
+    pending = [i for i in await _invoices(tenant) if i.status == InvoiceStatus.pending]
+    assert [i.coin_amount for i in pending] == [Decimal(coins)]
+    rows = await Enrollment.find({"tenant_id": tenant}).to_list()
+    assert {row.invoice_id for row in rows} == {pending[0].uid}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["before", "partial"])
+async def test_interrupted_run_is_completed_not_repeated_next_month(
+    tenant_id: str, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    # Fresh debt, no earlier invoice at all (reviewer fixtures 63, 83).
+    user = f"user-{uuid4()}"
+    await _borrow(tenant_id, user, "3")
+    await _borrow(tenant_id, user, "1", workspace="")
+    await _interrupted_run(tenant_id, monkeypatch, mode, REFERENCE)
+
+    same = await _run(tenant_id, REFERENCE)
+    later = await _run(tenant_id, NEXT_MONTH)
+    last = await _run(tenant_id, THIRD_MONTH)
+
+    assert (same["issued"], later["issued"], last["issued"]) == (0, 0, 0)
+    await _assert_one_invoice_holds_all_debt(tenant_id, "4")
+
+
+@pytest.mark.asyncio
+async def test_two_interrupted_runs_in_a_row_bill_each_row_once(
+    tenant_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    team, first, second = f"ws-{uuid4()}", f"user-{uuid4()}", f"user-{uuid4()}"
+    await _borrow(tenant_id, first, "3", workspace=team)
+    await _borrow(tenant_id, second, "1", workspace=team)
+    await _interrupted_run(tenant_id, monkeypatch, "before", REFERENCE)
+    await _borrow(tenant_id, first, "2", workspace=team)  # new debt next month
+    await _interrupted_run(tenant_id, monkeypatch, "partial", NEXT_MONTH)
+
+    await _run(tenant_id, THIRD_MONTH)
+    await _run(tenant_id, THIRD_MONTH)
+
+    pending = [i for i in await _invoices(tenant_id) if i.status == "pending"]
+    assert sorted(i.coin_amount for i in pending) == [Decimal(2), Decimal(4)]
+    rows = await Enrollment.find({"tenant_id": tenant_id}).to_list()
+    by_invoice = {i.uid: i.coin_amount for i in pending}
+    assert sorted(by_invoice[r.invoice_id] for r in rows) == [2, 4, 4]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_status", [InvoiceStatus.void, InvoiceStatus.paid])
+@pytest.mark.parametrize("mode", ["before", "partial"])
+async def test_interrupted_replacement_of_a_closed_invoice_is_completed(
+    tenant_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    old_status: InvoiceStatus,
+) -> None:
+    # Unsettled debt tagged with a void or paid invoice is billed anew; if that
+    # run is interrupted, the replacement must take the rows over on recovery.
+    user = f"user-{uuid4()}"
+    await _borrow(tenant_id, user, "3")
+    await _borrow(tenant_id, user, "1")
+    closed = await Invoice(
+        tenant_id=tenant_id,
+        user_id=user,
+        period_jalali="1404/12",
+        coin_amount=Decimal(4),
+        irr_amount=Decimal(4000),
+        due_date=datetime(2026, 3, 1),
+        status=old_status,
+        created_at=datetime(2026, 2, 1),
+    ).save()
+    await Enrollment.find({"tenant_id": tenant_id}).update_many({
+        "$set": {"invoice_id": closed.uid}
+    })
+    await _interrupted_run(tenant_id, monkeypatch, mode, REFERENCE)
+
+    await _run(tenant_id, REFERENCE)
+    await _run(tenant_id, NEXT_MONTH)
+
+    pending = [i for i in await _invoices(tenant_id) if i.status == "pending"]
+    assert [i.coin_amount for i in pending] == [Decimal(4)]
+    rows = await Enrollment.find({"tenant_id": tenant_id}).to_list()
+    assert {row.invoice_id for row in rows} == {pending[0].uid}
+
+
+@pytest.mark.asyncio
+async def test_recovery_never_takes_a_row_that_a_newer_invoice_holds(
+    tenant_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user = f"user-{uuid4()}"
+    await _borrow(tenant_id, user, "3")
+    await _borrow(tenant_id, user, "1")
+    await _interrupted_run(tenant_id, monkeypatch, "before", REFERENCE)
+    saved = (await _invoices(tenant_id))[0]
+    newer = await Invoice(
+        tenant_id=tenant_id,
+        user_id=user,
+        period_jalali="1405/03",
+        coin_amount=Decimal(1),
+        irr_amount=Decimal(1000),
+        due_date=datetime(2026, 6, 1),
+        status=InvoiceStatus.paid,
+        created_at=datetime(2099, 1, 1),
+    ).save()
+    one = (await Enrollment.find({"tenant_id": tenant_id}).to_list())[0]
+    await one.set({"invoice_id": newer.uid})
+
+    await _run(tenant_id, REFERENCE)
+
+    rows = {
+        r.uid: r.invoice_id
+        for r in await Enrollment.find({"tenant_id": tenant_id}).to_list()
+    }
+    assert rows[one.uid] == newer.uid
+    assert list(rows.values()).count(saved.uid) == 1
