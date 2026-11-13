@@ -10,8 +10,10 @@ from persiantools.jdatetime import JalaliDateTime
 from pymongo.errors import DuplicateKeyError
 
 from apps.billing.settlement import enrollment_debt
+from apps.billing.settlement import fresh_leftovers as _fresh_leftovers
 from apps.config.models import Configuration
 from apps.enrollment.billing_snapshot import debt_by_enrollment
+from apps.enrollment.billing_scope import scope_query, scope_workspace
 from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import AcquisitionType, Bundle
 
@@ -61,17 +63,8 @@ def jalali_period(reference: datetime) -> tuple[str, int]:
 
 
 def _scope_workspace(enrollment: Enrollment) -> str | None:
-    """
-    The workspace that decides which invoice scope bills ``enrollment``.
-
-    Empty and the user's own workspace (``workspace_id == user_id``) are the
-    personal workspace, as in ``resolve_billing_scope``: they return None.
-    Only a real team workspace is returned.
-    """
-    workspace_id = enrollment.workspace_id
-    if not workspace_id or workspace_id == enrollment.user_id:
-        return None
-    return workspace_id
+    """The team workspace that bills ``enrollment``, None when it is personal."""
+    return scope_workspace(enrollment.workspace_id, enrollment.user_id)
 
 
 def _scope_query(scope: _DebtScope) -> dict[str, object]:
@@ -82,15 +75,12 @@ def _scope_query(scope: _DebtScope) -> dict[str, object]:
         "paid_at": {"$in": [None, False]},
         "bundles.asset": "coin",
     }
-    if scope.workspace_id:
-        query["workspace_id"] = scope.workspace_id
-        # Same classification as _scope_workspace: a user's own workspace is
-        # that user's personal debt, never part of the team's.
-        query["user_id"] = {"$ne": scope.workspace_id}
-    else:
-        # Personal debt only: a member's team debt belongs to the team's scope.
-        query["user_id"] = scope.user_id
-        query["workspace_id"] = {"$in": [None, "", scope.user_id]}
+    # The shared personal/team rule (billing_scope.scope_query).
+    query.update(
+        scope_query(None, scope.workspace_id)
+        if scope.workspace_id
+        else scope_query(scope.user_id, None)
+    )
     return query
 
 
@@ -218,26 +208,6 @@ def _covered_coins(invoice: Invoice, count: int) -> list[Decimal]:
     if not isinstance(stored, list) or len(stored) != count:
         return [Decimal(0)] * count
     return [Decimal(str(coins)) for coins in stored]
-
-
-async def _fresh_leftovers(rows: list[Enrollment]) -> dict[str, list[Bundle]]:
-    """
-    Leftover bundles read from the database only, never from the Redis cache.
-
-    Recovery tags debt and records money to credit, so "does this row still
-    owe" must not come from a cached entry that a refill or a failed publish
-    left stale. TODO(PR #11): replace with
-    ``Enrollment.get_leftover_bundles_map(rows, fresh=True)`` once it is merged.
-    """
-    from apps.usage.models import Usage
-
-    if not rows:
-        return {}
-    latest = await Usage.get_latest_leftovers([row.uid for row in rows])
-    return {
-        row.uid: latest[row.uid][1] if row.uid in latest else row.bundles
-        for row in rows
-    }
 
 
 async def _complete_interrupted_tagging(  # ruff: ignore[complex-structure] -- one pass keeps the row rules together

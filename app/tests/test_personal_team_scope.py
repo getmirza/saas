@@ -6,9 +6,31 @@ workspace. The owner's personal debt and credit never mix with the team's.
 
 from __future__ import annotations
 
-import pytest
+from collections.abc import AsyncGenerator
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from uuid import uuid4
 
+import pytest
+import pytest_asyncio
+
+from apps.billing import payment_history
+from apps.billing.enrollment_side_effects import apply_purchase_side_effects
+from apps.billing.invoice_models import Invoice
+from apps.billing.invoice_schemas import InvoiceStatus
+from apps.billing.invoice_services import issue_monthly_invoices
+from apps.billing.settlement import settle_borrowed_debt
+from apps.config.models import Configuration
 from apps.enrollment.billing_scope import lock_keys, scope_query, scope_workspace
+from apps.enrollment.billing_snapshot import (
+    build_billing_snapshot,
+    outstanding_debt,
+    prepaid_leftover,
+)
+from apps.enrollment.models import Enrollment
+from apps.enrollment.schemas import AcquisitionType, Bundle, QuotasResponseSchema
+from apps.usage.models import Usage
+from apps.usage.services import create_usage
 
 
 @pytest.mark.parametrize(
@@ -55,25 +77,6 @@ def test_lock_keys_follow_the_same_rule() -> None:
 
 
 # --- Reads: debt summary, overdue list, prepaid balance, credit-limit history ---
-
-from collections.abc import AsyncGenerator  # ruff: ignore[module-import-not-at-top-of-file]
-from datetime import datetime, timedelta  # ruff: ignore[module-import-not-at-top-of-file]
-from decimal import Decimal  # ruff: ignore[module-import-not-at-top-of-file]
-from uuid import uuid4  # ruff: ignore[module-import-not-at-top-of-file]
-
-import pytest_asyncio  # ruff: ignore[module-import-not-at-top-of-file]
-
-from apps.billing import payment_history  # ruff: ignore[module-import-not-at-top-of-file]
-from apps.config.models import Configuration  # ruff: ignore[module-import-not-at-top-of-file]
-from apps.enrollment.billing_snapshot import (  # ruff: ignore[module-import-not-at-top-of-file]
-    build_billing_snapshot,
-    outstanding_debt,
-    prepaid_leftover,
-)
-from apps.enrollment.models import Enrollment  # ruff: ignore[module-import-not-at-top-of-file]
-from apps.enrollment.schemas import AcquisitionType, Bundle  # ruff: ignore[module-import-not-at-top-of-file]
-from apps.usage.models import Usage  # ruff: ignore[module-import-not-at-top-of-file]
-from apps.usage.services import create_usage  # ruff: ignore[module-import-not-at-top-of-file]
 
 
 @pytest_asyncio.fixture
@@ -127,13 +130,13 @@ async def _make_overdue(tenant_id: str, user: str, workspace: str | None) -> Non
         await row.set({"due_date": datetime.now() - timedelta(days=2)})
 
 
-async def _team_view(tenant_id: str, workspace: str):  # ruff: ignore[missing-return-type-private-function]
+async def _team_view(tenant_id: str, workspace: str) -> QuotasResponseSchema:
     return await build_billing_snapshot(
         tenant_id=tenant_id, asset="coin", user_id=None, workspace_id=workspace
     )
 
 
-async def _personal_view(tenant_id: str, user: str):  # ruff: ignore[missing-return-type-private-function]
+async def _personal_view(tenant_id: str, user: str) -> QuotasResponseSchema:
     return await build_billing_snapshot(
         tenant_id=tenant_id, asset="coin", user_id=user, workspace_id=None
     )
@@ -248,3 +251,134 @@ async def test_credit_limit_history_card_example_and_reverse(tenant: str) -> Non
     assert await _received(tenant, None, owner) == Decimal(6)  # team history
     assert await _received(tenant, owner, None) == Decimal(10)
     assert await _received(tenant, member, None) == Decimal(5)  # not 11
+
+
+# --- Writes: settlement, purchase side effects (an invoice is paid at zero debt) ---
+
+
+FIRST_OF_MONTH = datetime(2026, 3, 21, 0, 5, tzinfo=UTC)  # 1405/01/01
+
+
+async def _settle(
+    tenant_id: str, user: str, workspace: str | None, amount: str
+) -> Decimal:
+    return await settle_borrowed_debt(
+        tenant_id=tenant_id,
+        user_id=user,
+        workspace_id=workspace,
+        asset="coin",
+        amount=Decimal(amount),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_payment_with_the_users_own_workspace_settles_all_personal_debt(
+    tenant: str,
+) -> None:
+    # The review's case: 1 coin with no workspace + 4 coins with workspace u.
+    user = f"user-{uuid4()}"
+    await _debt(tenant, user, "1", None)
+    await _debt(tenant, user, "4", user)
+
+    applied = await _settle(tenant, user, user, "5")
+
+    assert applied == Decimal(5)
+    assert (await _personal_view(tenant, user)).outstanding_debt == Decimal(0)
+
+
+@pytest.mark.asyncio
+async def test_a_personal_top_up_never_settles_team_debt(tenant: str) -> None:
+    user, team = f"user-{uuid4()}", f"team-{uuid4()}"
+    await _debt(tenant, user, "1", None)
+    await _debt(tenant, user, "4", team)  # older/other: team debt of the same user
+
+    applied = await _settle(tenant, user, None, "5")
+
+    assert applied == Decimal(1)  # only the personal coin
+    assert (await _team_view(tenant, team)).outstanding_debt == Decimal(4)
+
+
+@pytest.mark.asyncio
+async def test_a_team_payment_never_settles_the_owners_personal_debt(
+    tenant: str,
+) -> None:
+    owner, member = f"owner-{uuid4()}", f"member-{uuid4()}"
+    await _debt(tenant, member, "4", owner)  # team
+    await _debt(tenant, owner, "7", owner)  # the owner's personal
+
+    applied = await _settle(tenant, member, owner, "20")
+
+    assert applied == Decimal(4)
+    assert (await _personal_view(tenant, owner)).outstanding_debt == Decimal(7)
+
+
+async def _purchase(
+    tenant_id: str, user: str, workspace: str | None, coins: str, invoice_id: str
+) -> None:
+    enrollment = await Enrollment(
+        tenant_id=tenant_id,
+        user_id=user,
+        workspace_id=workspace,
+        acquisition_type=AcquisitionType.purchased,
+        status="active",
+        price=Decimal(1000),
+        invoice_id=invoice_id,
+        purchase_id=f"purchase-{uuid4()}",
+        bundles=[Bundle(asset="coin", quota=Decimal(coins))],
+    ).save()
+    await apply_purchase_side_effects(enrollment, tenant_id=tenant_id)
+
+
+async def _only_invoice(tenant_id: str) -> Invoice:
+    (invoice,) = await Invoice.find({"tenant_id": tenant_id}).to_list()
+    return invoice
+
+
+@pytest.mark.asyncio
+async def test_a_purchase_with_the_users_own_workspace_pays_the_whole_invoice(
+    tenant: str,
+) -> None:
+    user = f"user-{uuid4()}"
+    await _debt(tenant, user, "1", None)
+    await _debt(tenant, user, "4", user)
+    await issue_monthly_invoices(reference=FIRST_OF_MONTH, tenant_id=tenant, force=True)
+    invoice = await _only_invoice(tenant)
+    assert invoice.coin_amount == Decimal(5)
+
+    await _purchase(tenant, user, user, "5", invoice.uid)
+
+    assert (await _only_invoice(tenant)).status == InvoiceStatus.paid
+    assert (await _personal_view(tenant, user)).outstanding_debt == Decimal(0)
+
+
+@pytest.mark.asyncio
+async def test_an_invoice_stays_open_while_any_of_its_debt_remains(
+    tenant: str,
+) -> None:
+    user = f"user-{uuid4()}"
+    await _debt(tenant, user, "1", None)
+    await _debt(tenant, user, "4", user)
+    await issue_monthly_invoices(reference=FIRST_OF_MONTH, tenant_id=tenant, force=True)
+    invoice = await _only_invoice(tenant)
+
+    await _purchase(tenant, user, None, "3", invoice.uid)  # covers only 3 of 5
+
+    assert (await _only_invoice(tenant)).status == InvoiceStatus.pending
+    assert (await _personal_view(tenant, user)).outstanding_debt == Decimal(2)
+
+    await _purchase(tenant, user, None, "2", invoice.uid)  # the rest
+
+    assert (await _only_invoice(tenant)).status == InvoiceStatus.paid
+
+
+@pytest.mark.asyncio
+async def test_a_team_invoice_is_not_paid_by_a_personal_purchase(tenant: str) -> None:
+    owner, member = f"owner-{uuid4()}", f"member-{uuid4()}"
+    await _debt(tenant, member, "4", owner)
+    await issue_monthly_invoices(reference=FIRST_OF_MONTH, tenant_id=tenant, force=True)
+    invoice = await _only_invoice(tenant)
+
+    await _purchase(tenant, member, None, "4", invoice.uid)  # personal, wrong scope
+
+    assert (await _only_invoice(tenant)).status == InvoiceStatus.pending
+    assert (await _team_view(tenant, owner)).outstanding_debt == Decimal(4)
