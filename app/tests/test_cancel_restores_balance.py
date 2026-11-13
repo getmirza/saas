@@ -521,3 +521,33 @@ async def test_a_refund_before_the_invoice_run_is_not_billed(
 
     assert await Invoice.find({"tenant_id": tenant, "user_id": USER}).count() == 0
     assert (await _snapshot(tenant))[1] == Decimal(0)
+
+
+@pytest.mark.asyncio
+async def test_a_refunded_credit_entry_past_its_due_date_does_not_block(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    """
+    Third review: a refunded entry owes 0 but stays unpaid. Past its due date
+    it must not read as overdue debt while another debt is not yet due.
+    """
+    refunded = await _charge(tenant, "5", 95208)
+    await _cancel(authenticated_client, refunded)
+    await _charge(tenant, "2", 95209)
+    entry = await Enrollment.find_one({"uid": refunded.consumptions[0].enrollment_id})
+    await entry.set({"due_date": datetime.now() - timedelta(days=1)})
+
+    snap = await build_billing_snapshot(tenant_id=tenant, asset="coin", user_id=USER)
+
+    assert (snap.outstanding_debt, snap.overdue) == (Decimal(2), False)
+
+
+@pytest.mark.asyncio
+async def test_an_unpaid_debt_past_its_due_date_still_blocks(tenant: str) -> None:
+    usage = await _charge(tenant, "5", 95210)
+    entry = await Enrollment.find_one({"uid": usage.consumptions[0].enrollment_id})
+    await entry.set({"due_date": datetime.now() - timedelta(days=1)})
+
+    snap = await build_billing_snapshot(tenant_id=tenant, asset="coin", user_id=USER)
+
+    assert snap.overdue is True

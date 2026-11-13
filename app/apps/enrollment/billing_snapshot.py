@@ -140,6 +140,23 @@ async def debt_by_enrollment(
     ]
 
 
+async def _overdue_debt_exists(
+    tenant_id: str, user_id: str | None, workspace_id: str | None
+) -> bool:
+    overdue = await Enrollment.overdue_enrollments(
+        tenant_id, user_id, workspace_id=workspace_id
+    )
+    leftovers = await Enrollment.get_leftover_bundles_map(overdue)
+    for enrollment in overdue:
+        for asset in {bundle.asset for bundle in enrollment.bundles}:
+            owed = await enrollment_debt(
+                enrollment, asset=asset, leftover_bundles=leftovers[enrollment.uid]
+            )
+            if owed > 0:
+                return True
+    return False
+
+
 async def build_billing_snapshot(
     *,
     tenant_id: str,
@@ -165,11 +182,12 @@ async def build_billing_snapshot(
         )
         debt = max(Decimal(0), debt)
 
-    overdue_enrollments = await Enrollment.overdue_enrollments(
-        tenant_id, user_id, workspace_id=workspace_id
+    # Block usage only when a past-due borrow itself still owes something and
+    # debt remains unsettled. A refunded credit entry owes 0 but stays unpaid
+    # until a payment marks it; past its due date it must not block.
+    has_overdue = debt > 0 and await _overdue_debt_exists(
+        tenant_id, user_id, workspace_id
     )
-    # Block usage only when past-due borrow exists *and* debt remains unsettled.
-    has_overdue = bool(overdue_enrollments) and debt > 0
 
     leftover = max(
         Decimal(0),

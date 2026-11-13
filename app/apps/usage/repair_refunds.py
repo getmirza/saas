@@ -8,8 +8,8 @@ below the amount) got nothing back, but the reversal was saved.
 This finds every such reversal and, per entry, what is missing. Dry run by
 default: it prints one JSON line per entry and a summary, and writes nothing.
 
-    python -m apps.usage.repair_refunds --days 30
-    python -m apps.usage.repair_refunds --days 30 --apply --invoices-paused
+    python -m apps.usage.repair_refunds --days 45
+    python -m apps.usage.repair_refunds --days 45 --apply --invoices-paused
 
 ``--apply`` repairs only entries it can repair safely, each under the usage
 lock of its scope and entry, re-checked under that lock:
@@ -21,7 +21,7 @@ A repair is a new usage of amount 0 whose leftover for the entry is the
 corrected one (append-only; the entry's balance is its latest usage's
 leftover). Its idempotency key ``refund-repair:<reversal>:<entry>`` is unique,
 so a rerun or a crash-and-retry never repairs twice. The credit entry is then
-closed, the cached leftover dropped, and the result read back and checked.
+closed, and the leftover read back (cache first) and checked.
 
 Run it only on saas 0.1.20 or later (invoice runs hold the same scope lock) and
 with the invoice scheduler paused and drained (INVOICE_SCHEDULER_ENABLED=false,
@@ -42,7 +42,6 @@ from decimal import Decimal
 from pymongo import DESCENDING
 from pymongo.errors import DuplicateKeyError
 
-from apps.enrollment import leftover_cache
 from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import AcquisitionType, Bundle
 
@@ -114,7 +113,11 @@ async def assess(reversal: Usage, consumption: UsageConsumption) -> dict:
     given = _quota(after, reversal.asset) - _quota(before, reversal.asset)
     missing = -consumption.amount - given
     row["missing"] = str(missing)
-    if missing <= 0:
+    if missing < 0:
+        # The old cancel added the amount to every bundle of the asset, so an
+        # entry with two such bundles got back more than it gave.
+        return {**row, "action": "owner_decision", "why": "over_credited"}
+    if missing == 0:
         return {**row, "action": OK}
 
     if await Usage.find_one({"idempotency_key": repair_key(reversal, entry_id)}):
@@ -193,7 +196,8 @@ async def _apply(reversal: Usage, entry_id: str, run_id: str) -> dict:
         except DuplicateKeyError:
             return {**row, "applied": False, "why": "already_repaired"}
         await close_credit_entry(entry)
-        await leftover_cache.forget([entry_id])
+        # The save wrote its leftover through to the cache with a newer
+        # timestamp, so an older fill cannot replace it; read back to check.
         seen = (await Enrollment.get_leftover_bundles_map([entry]))[entry_id]
         verified = _quota(seen, fresh.asset) == Decimal(row["leftover_after_repair"])
         return {**row, "applied": True, "repair_usage": fix.uid, "verified": verified}
@@ -218,7 +222,12 @@ async def run(
     }
     if tenant_id:
         query["tenant_id"] = tenant_id
-    summary: dict = {"run_id": run_id, "mode": "apply" if apply else "dry_run"}
+    summary: dict = {
+        "run_id": run_id,
+        "mode": "apply" if apply else "dry_run",
+        "since": since.isoformat(),
+        "tenant_id": tenant_id,
+    }
     totals: dict[str, dict[str, object]] = {}
     for reversal in await Usage.find(query).sort([("created_at", 1)]).to_list():
         for consumption in reversal.consumptions:
@@ -245,7 +254,8 @@ def _print_line(row: dict) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--days", type=int, default=30)
+    # No default: cover every refund since saas 0.1.19 went live, and say so.
+    parser.add_argument("--days", type=int, required=True)
     parser.add_argument("--tenant")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--invoices-paused", action="store_true")

@@ -8,8 +8,9 @@ Rules (Trello card 58, saas PR #11):
 - The amount goes back to the first bundle of the asset (the one a usage
   draws from). An emptied entry gets a bundle shaped like the granted one.
 - Nothing grows past what was granted. On a credit (borrowed) entry the part
-  the user already paid (``settled_debt``) is not put back: put back, it could
-  be spent again with no new debt.
+  the user already paid (``settled_debt``) is not on the entry to give back
+  (debt cannot go below 0); it is money paid, returned as "paid" for the
+  owner to refund or credit.
 - A credit entry already on an invoice keeps its debt: lowering the debt would
   leave the invoice asking for more than is owed. Whether such a refund lowers
   the invoice or becomes a credit note is an owner decision; until then it is

@@ -123,14 +123,3 @@ async def set_many(
             await pipe.execute()
     except Exception:  # ruff: ignore[blind-except]
         logger.warning("leftover cache write failed", exc_info=True)
-
-
-async def forget(enrollment_ids: list[str]) -> None:
-    """Drop cached leftovers so the next read rebuilds them from usages."""
-    client = _get_client()
-    if client is None or not enrollment_ids:
-        return
-    try:
-        await client.delete(*(KEY_PREFIX + uid for uid in enrollment_ids))
-    except Exception:
-        logger.warning("leftover cache delete failed", exc_info=True)

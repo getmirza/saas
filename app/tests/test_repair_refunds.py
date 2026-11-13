@@ -175,4 +175,28 @@ async def test_a_refund_made_by_the_fixed_cancel_needs_nothing(
 
 
 def test_apply_refuses_to_run_while_invoices_may_run() -> None:
-    assert repair_refunds.main(["--apply"]) == 2
+    assert repair_refunds.main(["--days", "45", "--apply"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_an_old_double_credit_is_reported_not_hidden(tenant: str) -> None:
+    """The old cancel credited every coin bundle of a pack; that excess is listed."""
+    await _pack(
+        tenant,
+        "0",
+        bundles=[
+            Bundle(asset="coin", quota=Decimal(4)),
+            Bundle(asset="coin", quota=Decimal(6)),
+        ],
+    )
+    usage = await _charge(tenant, "3", 95308)
+    await _old_reversal(usage)
+
+    rows, _ = await _run(tenant, apply=True)
+
+    [row] = [r for r in rows if r["charge"] == usage.uid]
+    assert (row["action"], row["why"], Decimal(row["missing"])) == (
+        "owner_decision",
+        "over_credited",
+        Decimal(-3),
+    )
