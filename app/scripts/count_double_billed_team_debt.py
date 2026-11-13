@@ -17,6 +17,11 @@ each enrollment at issue time is not kept). So the script reports an upper
 bound per invoice: the lower of the invoice's coins and the member's team
 borrowed coin quota. Treat totals as "at most".
 
+Three checks (all counts and coin upper bounds): issued personal invoices that
+repeat team debt; real-team debt inside an open personal invoice (tagged or
+not); and old untagged open invoices that merge a user's own-workspace debt
+with another user's debt in that workspace (run this one before deploying).
+
 Output holds counts and totals only. User ids appear nowhere; ``--show-hashes``
 adds a short salted hash per candidate for cross-checking.
 
@@ -117,6 +122,70 @@ def _team_debt_in_open_personal_invoices(
     ]
 
 
+def _untagged_merged_own_workspace_invoices(
+    db: Any, scope: dict[str, Any], invoices: list[dict]
+) -> list[dict[str, Any]]:
+    """
+    Old open invoices built from one workspace that is a user's own id, with
+    that user's debt and another user's debt in it, and no row tagged to them.
+
+    Main built one invoice for such a merged scope. Without tags the new code
+    cannot tell which rows are on it, so it can bill the other user's part
+    again. The count is an upper bound: the other users' unpaid coins in that
+    workspace, at most the invoice's coins. Counts only; nothing to fix in code.
+    """
+    tagged = {
+        row["invoice_id"]
+        for row in db["enrollment"].find(
+            {**scope, "invoice_id": {"$nin": [None, ""]}}, {"invoice_id": 1}
+        )
+    }
+    candidates: dict[tuple[str, str], dict] = {
+        (i["tenant_id"], i["workspace_id"]): i
+        for i in invoices
+        if i.get("status") == "pending"
+        and i.get("workspace_id")
+        and i.get("workspace_id") == i.get("user_id")
+        and (i.get("meta_data") or {}).get("enrollment_ids") is None
+        and i.get("uid") not in tagged
+    }
+    owners: set[tuple[str, str]] = set()
+    others: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+    for enrollment in db["enrollment"].find({
+        **scope,
+        "acquisition_type": "borrowed",
+        "paid_at": {"$in": [None, False]},
+        "bundles.asset": "coin",
+        "workspace_id": {"$nin": [None, ""]},
+    }):
+        key = (enrollment["tenant_id"], enrollment["workspace_id"])
+        if key not in candidates:
+            continue
+        if enrollment["user_id"] == enrollment["workspace_id"]:
+            owners.add(key)
+            continue
+        others[key] += sum(
+            (
+                _dec(b.get("quota"))
+                for b in enrollment.get("bundles", [])
+                if b.get("asset") == "coin"
+            ),
+            Decimal(0),
+        )
+    return [
+        {
+            "tenant_id": key[0],
+            "user_id": key[1],
+            "invoice": (key[0], candidates[key].get("uid")),
+            "coins_upper_bound": min(
+                others[key], _dec(candidates[key].get("coin_amount"))
+            ),
+        }
+        for key in owners
+        if others.get(key, Decimal(0)) > 0
+    ]
+
+
 def count_double_billed(db: Any, tenant_id: str | None = None) -> dict[str, Any]:
     scope: dict[str, Any] = {"is_deleted": False}
     if tenant_id:
@@ -189,6 +258,7 @@ def count_double_billed(db: Any, tenant_id: str | None = None) -> dict[str, Any]
             })
 
     own = _team_debt_in_open_personal_invoices(db, scope, invoices)
+    merged = _untagged_merged_own_workspace_invoices(db, scope, invoices)
 
     paid = [c for c in candidates if c["status"] == "paid"]
     return {
@@ -209,7 +279,14 @@ def count_double_billed(db: Any, tenant_id: str | None = None) -> dict[str, Any]
         "team_debt_coins_upper_bound": sum(
             (o["coins_upper_bound"] for o in own), Decimal(0)
         ),
-        "_candidates": candidates + own,
+        "untagged_merged_own_workspace_invoices": len(merged),
+        "untagged_merged_own_workspace_users": len({
+            (m["tenant_id"], m["user_id"]) for m in merged
+        }),
+        "untagged_merged_own_workspace_coins_upper_bound": sum(
+            (m["coins_upper_bound"] for m in merged), Decimal(0)
+        ),
+        "_candidates": candidates + own + merged,
     }
 
 

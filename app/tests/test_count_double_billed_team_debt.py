@@ -110,3 +110,45 @@ def test_personal_only_debt_is_not_a_team_candidate() -> None:
     assert result["coins_upper_bound_total"] == Decimal(0)
     assert result["team_debt_in_open_personal_invoices"] == 0
     assert result["team_debt_coins_upper_bound"] == Decimal(0)
+
+
+def test_counts_old_untagged_invoice_merging_own_workspace_and_another_users_debt() -> (
+    None
+):
+    db = mongomock.MongoClient()["saas"]
+    old = _invoice("w", "w", "5", "pending")  # workspace id == a user's own id
+    old["uid"] = "inv-old"
+    tagged = _invoice("x", "x", "5", "pending")
+    tagged["uid"] = "inv-tagged"
+    with_ids = _invoice("y", "y", "5", "pending")
+    with_ids["uid"] = "inv-ids"
+    with_ids["meta_data"] = {"enrollment_ids": ["a"]}
+    paid = _invoice("z", "z", "5", "paid")
+    paid["uid"] = "inv-paid"
+    team = _invoice("t1", "team-7", "5", "pending")  # a real team, not a user id
+    team["uid"] = "inv-team"
+    db["invoice"].insert_many([old, tagged, with_ids, paid, team])
+    rows = [
+        _enrollment("w", "w", "1"),  # the owner's own-workspace debt
+        _enrollment("v", "w", "4"),  # another user's debt in that workspace
+        _enrollment("x", "x", "1"),
+        _enrollment("xv", "x", "4"),
+        _enrollment("y", "y", "1"),
+        _enrollment("yv", "y", "4"),
+        _enrollment("z", "z", "1"),
+        _enrollment("zv", "z", "4"),
+        _enrollment("t1", "team-7", "1"),
+        _enrollment("t2", "team-7", "4"),
+    ]
+    rows[2]["invoice_id"] = "inv-tagged"
+    db["enrollment"].insert_many(rows)
+    before = {n: list(db[n].find()) for n in ("enrollment", "invoice")}
+
+    result = count_double_billed(db)
+
+    assert result["untagged_merged_own_workspace_invoices"] == 1
+    assert result["untagged_merged_own_workspace_users"] == 1
+    assert result["untagged_merged_own_workspace_coins_upper_bound"] == Decimal(4)
+    result.pop("_candidates")
+    assert not any(name in str(result) for name in ("'w'", "'v'", "inv-old"))
+    assert {n: list(db[n].find()) for n in before} == before

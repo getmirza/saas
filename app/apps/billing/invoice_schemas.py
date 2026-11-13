@@ -10,7 +10,8 @@ from pydantic import BaseModel, Field, field_validator
 COVERED_IDS_KEY = "enrollment_ids"  # internal: debt rows the amount was built from
 COVERED_COINS_KEY = "enrollment_coins"  # internal: coins per row at issue time
 ADJUSTMENTS_KEY = "adjustments"  # audit of reductions, voids and flags
-MANUAL_CREDIT_KEY = "manual_credit_coins"  # coins to credit by hand
+MANUAL_CREDIT_ROWS_KEY = "manual_credit_rows"  # internal: coins to credit, per row
+MANUAL_CREDIT_KEY = "manual_credit_coins"  # response only: the total of those rows
 # Only these keys leave the service; row ids stay inside.
 PUBLIC_META_KEYS = frozenset({ADJUSTMENTS_KEY, MANUAL_CREDIT_KEY})
 
@@ -52,7 +53,13 @@ class InvoiceResponseSchema(InvoiceSchema):
     def hide_internal_meta(cls, value: dict | None) -> dict | None:
         if value is None:
             return None
-        return {k: v for k, v in value.items() if k in PUBLIC_META_KEYS}
+        public = {k: v for k, v in value.items() if k in PUBLIC_META_KEYS}
+        rows = value.get(MANUAL_CREDIT_ROWS_KEY) or {}
+        if rows:
+            public[MANUAL_CREDIT_KEY] = str(
+                sum((Decimal(str(coins)) for coins in rows.values()), Decimal(0))
+            )
+        return public
 
 
 class InvoiceIssueResponse(BaseModel):
