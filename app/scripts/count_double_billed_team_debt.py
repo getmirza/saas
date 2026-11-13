@@ -43,8 +43,13 @@ def _dec(value: Any) -> Decimal:
     return Decimal(str(getattr(value, "to_decimal", lambda: value)()))
 
 
-def _has_workspace(doc: dict) -> bool:
-    return bool(doc.get("workspace_id"))
+def _is_team(doc: dict) -> bool:
+    """
+    A real team workspace. Same rule as the issuer: empty, missing and the
+    user's own id are the personal workspace; any other id is a team.
+    """
+    workspace = doc.get("workspace_id")
+    return bool(workspace) and workspace != doc.get("user_id")
 
 
 def _team_debt_in_open_personal_invoices(
@@ -61,10 +66,7 @@ def _team_debt_in_open_personal_invoices(
     """
     open_personal: dict[tuple[str, str], list[dict]] = defaultdict(list)
     for invoice in invoices:
-        workspace = invoice.get("workspace_id")
-        if invoice.get("status") == "pending" and (
-            not workspace or workspace == invoice["user_id"]
-        ):
+        if invoice.get("status") == "pending" and not _is_team(invoice):
             open_personal[invoice["tenant_id"], invoice["user_id"]].append(invoice)
 
     quota: dict[tuple[str, str, str], Decimal] = defaultdict(Decimal)
@@ -75,10 +77,9 @@ def _team_debt_in_open_personal_invoices(
         "paid_at": {"$in": [None, False]},
         "bundles.asset": "coin",
     }):
-        workspace = enrollment.get("workspace_id")
-        user = enrollment["user_id"]
-        if not workspace or workspace == user:
+        if not _is_team(enrollment):
             continue
+        user = enrollment["user_id"]
         mine = open_personal.get((enrollment["tenant_id"], user), [])
         tag = enrollment.get("invoice_id")
         invoice = next((i for i in mine if tag and i.get("uid") == tag), None)
@@ -125,7 +126,7 @@ def count_double_billed(db: Any, tenant_id: str | None = None) -> dict[str, Any]
     team_invoice_periods = {
         (i["tenant_id"], i["workspace_id"], i["period_jalali"])
         for i in invoices
-        if _has_workspace(i)
+        if _is_team(i)
     }
 
     team_quota: dict[tuple[str, str, str], Decimal] = defaultdict(Decimal)
@@ -137,6 +138,8 @@ def count_double_billed(db: Any, tenant_id: str | None = None) -> dict[str, Any]
         "bundles.asset": "coin",
     })
     for enrollment in enrollments:
+        if not _is_team(enrollment):
+            continue
         key = (
             enrollment["tenant_id"],
             enrollment["user_id"],
@@ -156,7 +159,7 @@ def count_double_billed(db: Any, tenant_id: str | None = None) -> dict[str, Any]
 
     candidates: list[dict[str, Any]] = []
     for invoice in invoices:
-        if _has_workspace(invoice):
+        if _is_team(invoice):
             continue
         tenant, user, period = (
             invoice["tenant_id"],

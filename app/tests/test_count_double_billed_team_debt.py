@@ -88,3 +88,25 @@ def test_counts_real_team_debt_inside_an_open_personal_invoice() -> None:
     result.pop("_candidates")  # internal; main() prints only the counts
     assert not any(user in str(result) for user in ("u1", "u2", "u3", "u4"))
     assert {n: list(db[n].find()) for n in before} == before
+
+
+def test_personal_only_debt_is_not_a_team_candidate() -> None:
+    # None, "" and the user's own id all mean personal: no real team exists.
+    db = mongomock.MongoClient()["saas"]
+    db["enrollment"].insert_many([
+        _enrollment("u", None, "1"),
+        _enrollment("u", "u", "4"),
+        _enrollment("u", "", "2"),
+    ])
+    db["invoice"].insert_many([
+        _invoice("u", None, "1", "paid"),
+        _invoice("u", "u", "4", "paid"),
+        _invoice("u", "", "2", "pending"),
+    ])
+
+    result = count_double_billed(db)
+
+    assert result["candidate_invoices"] == 0
+    assert result["coins_upper_bound_total"] == Decimal(0)
+    assert result["team_debt_in_open_personal_invoices"] == 0
+    assert result["team_debt_coins_upper_bound"] == Decimal(0)
