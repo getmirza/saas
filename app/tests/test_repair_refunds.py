@@ -429,3 +429,140 @@ async def test_a_refund_by_the_fixed_cancel_without_active_pack_is_not_moved_lat
 
     assert _only(rows, usage)["action"] == "ok"
     assert await _leftover_of(later) == Decimal(1)
+
+
+# ---- third review: crash safety and expiry in the repair
+
+
+@pytest.mark.asyncio
+async def test_a_crash_after_the_repair_usage_never_leaves_a_spendable_credit(
+    tenant: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    charge = await _charge(tenant, "4.5", 95330)
+    entry_id = charge.consumptions[0].enrollment_id
+    reversal = await _old_reversal(charge)
+    original = Usage.save
+    fired = False
+
+    async def crash_after_save(self: Usage, *args: object, **kwargs: object) -> object:
+        nonlocal fired
+        result = await original(self, *args, **kwargs)
+        if (self.idempotency_key or "").startswith("refund-repair:") and not fired:
+            fired = True
+            raise RuntimeError("crash after the repair usage was saved")
+        return result
+
+    monkeypatch.setattr(Usage, "save", crash_after_save)
+    with pytest.raises(RuntimeError):
+        await repair_refunds._apply(reversal, entry_id, "test")
+    await repair_refunds._apply(reversal, entry_id, "test")  # the retry
+
+    entry = await Enrollment.find_one({"uid": entry_id})
+    assert entry.status == "inactive"
+    await _settle(tenant, "1")
+    again = await _charge(tenant, "4.5", 95331)
+    assert entry_id not in {c.enrollment_id for c in again.consumptions}
+    assert (await _snapshot(tenant))[1] == Decimal("4.5")  # new debt, not free
+
+
+@pytest.mark.asyncio
+async def test_a_repair_saved_but_not_closed_is_completed_on_retry(
+    tenant: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A half-done repair (usage saved, entry still open) is finished by a rerun."""
+    charge = await _charge(tenant, "4.5", 95332)
+    entry_id = charge.consumptions[0].enrollment_id
+    reversal = await _old_reversal(charge)
+
+    async def never_closes(entry: Enrollment) -> None:
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(repair_refunds, "close_credit_entry", never_closes)
+    await repair_refunds._apply(reversal, entry_id, "test")
+    assert (await Enrollment.find_one({"uid": entry_id})).status == "active"
+    monkeypatch.undo()
+
+    row = await repair_refunds._apply(reversal, entry_id, "test")
+
+    assert row.get("why") == "already_repaired"
+    assert (await Enrollment.find_one({"uid": entry_id})).status == "inactive"
+
+
+async def _old_refund_on_expired_pack(
+    tenant: str, key: int
+) -> tuple[Enrollment, Usage]:
+    old = await _pack(tenant, "2", expire_at=datetime.now() + timedelta(days=1))
+    charge = await _charge(tenant, "2", key)
+    await old.set({"expire_at": datetime.now() - timedelta(minutes=1)})
+    return old, await _old_reversal(charge)
+
+
+@pytest.mark.asyncio
+async def test_repair_replaces_a_target_that_expired_after_it_was_chosen(
+    tenant: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old, reversal = await _old_refund_on_expired_pack(tenant, 95333)
+    soon = await _pack(tenant, "1", expire_at=datetime.now() + timedelta(days=1))
+    later = await _pack(tenant, "1", expire_at=datetime.now() + timedelta(days=2))
+    original = repair_refunds.find_active_pack
+    picked: list[str] = []
+
+    async def expiring(**kwargs: object) -> Enrollment | None:
+        found = await original(**kwargs)
+        if found and not picked:
+            picked.append(found.uid)
+            await found.set({"expire_at": datetime.now() - timedelta(seconds=1)})
+        return found
+
+    monkeypatch.setattr(repair_refunds, "find_active_pack", expiring)
+
+    row = await repair_refunds._apply(reversal, old.uid, "test")
+
+    assert picked == [soon.uid]
+    assert row["verified"] is True
+    assert await _leftover_of(soon) == Decimal(1)
+    assert await _leftover_of(later) == Decimal(3)
+
+
+@pytest.mark.asyncio
+async def test_repair_falls_back_to_the_original_pack_when_every_target_expires(
+    tenant: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old, reversal = await _old_refund_on_expired_pack(tenant, 95334)
+    only = await _pack(tenant, "1", expire_at=datetime.now() + timedelta(days=1))
+    original = repair_refunds.find_active_pack
+
+    async def always_expiring(**kwargs: object) -> Enrollment | None:
+        found = await original(**kwargs)
+        if found:
+            await found.set({"expire_at": datetime.now() - timedelta(seconds=1)})
+        return found
+
+    monkeypatch.setattr(repair_refunds, "find_active_pack", always_expiring)
+
+    row = await repair_refunds._apply(reversal, old.uid, "test")
+
+    assert row["warning"] == "no_active_pack"
+    assert await _leftover_of(only) == Decimal(1)  # never credited
+
+
+@pytest.mark.asyncio
+async def test_repair_does_not_report_verified_for_coins_that_are_unavailable(
+    tenant: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old, reversal = await _old_refund_on_expired_pack(tenant, 95335)
+    target = await _pack(tenant, "1", expire_at=datetime.now() + timedelta(days=1))
+    original = Usage.save
+
+    async def expire_while_saving(
+        self: Usage, *args: object, **kwargs: object
+    ) -> object:
+        if (self.idempotency_key or "").startswith("refund-repair:"):
+            await target.set({"expire_at": datetime.now() - timedelta(seconds=1)})
+        return await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Usage, "save", expire_while_saving)
+
+    row = await repair_refunds._apply(reversal, old.uid, "test")
+
+    assert (row["applied"], row["verified"]) == (True, False)

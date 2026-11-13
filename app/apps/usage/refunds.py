@@ -22,7 +22,8 @@ Rules (Trello card 58, saas PR #11):
   to the original pack, with a warning.
 - A refunded credit entry is closed, so its coins can never be drawn again.
 What is not restored on the entry is returned with its reason, for the reversal
-to record and for the caller to hand to the credit note or the wallet.
+to record and for the caller to hand to the wallet (or to flag for a manual
+credit when the charge is on an invoice).
 """
 
 import logging
@@ -419,19 +420,23 @@ async def _build(
     return plan
 
 
+async def pack_is_active(tenant_id: str, pack_id: str) -> bool:
+    """Whether a pack can be drawn from right now (exists, active, not expired)."""
+    pack = await Enrollment.find_one({"tenant_id": tenant_id, "uid": pack_id})
+    return not (
+        pack is None
+        or pack.is_deleted
+        or pack.status != "active"
+        or (pack.expire_at is not None and pack.expire_at <= datetime.now())
+    )
+
+
 async def _targets_still_active(plan: ReversalPlan, tenant_id: str) -> bool:
     """Whether every pack that gets redirected coins is still active right now."""
-    now = datetime.now()
-    for moved in plan.redirected.values():
-        target = await Enrollment.find_one({"tenant_id": tenant_id, "uid": moved["to"]})
-        if (
-            target is None
-            or target.is_deleted
-            or target.status != "active"
-            or (target.expire_at is not None and target.expire_at <= now)
-        ):
-            return False
-    return True
+    return all([
+        await pack_is_active(tenant_id, moved["to"])
+        for moved in plan.redirected.values()
+    ])
 
 
 async def plan_reversal(
@@ -448,7 +453,10 @@ async def plan_reversal(
 
     The chosen packs are checked once more right before the plan is returned
     (the caller saves the reversal next). A pack that expired meanwhile is
-    replaced; after three tries the original pack is credited instead.
+    replaced; after three tries the original pack is credited instead. This
+    protection is best-effort: a pack can still expire in the short time
+    between this check and the save of the reversal (no transaction spans the
+    two), and then the coins sit on an expired pack until someone notices.
     """
     entries = {
         e.uid: e

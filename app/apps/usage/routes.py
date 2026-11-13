@@ -292,7 +292,7 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             amount=item.amount,
             variant=item.variant,
             # Coins already paid, or on an invoice, are not restored on their
-            # entry; the reversal names where they went (wallet, credit note).
+            # entry; the reversal names where they went (wallet, manual credit flag).
             meta_data=plan.meta_data(item.meta_data),
             # The cancellation is recorded under whoever cancelled, not under
             # whoever sent the original usage.

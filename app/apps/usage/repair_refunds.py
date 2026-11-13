@@ -66,6 +66,7 @@ from .refunds import (
     give_back,
     grant_wallet_coins,
     is_expired,
+    pack_is_active,
 )
 from .schemas import UsageConsumption
 
@@ -122,7 +123,12 @@ async def _done(
 
 
 async def _assess_expired(
-    reversal: Usage, consumption: UsageConsumption, entry: Enrollment, row: dict
+    reversal: Usage,
+    consumption: UsageConsumption,
+    entry: Enrollment,
+    row: dict,
+    *,
+    redirect: bool = True,
 ) -> dict | None:
     """
     Rule 3: a refund that went to a pack already expired goes to the user's
@@ -135,13 +141,17 @@ async def _assess_expired(
         return None
     if entry.uid in ((reversal.meta_data or {}).get("refund_no_active_pack") or []):
         return None
-    target = await find_active_pack(
-        tenant_id=reversal.tenant_id,
-        owner_user_id=entry.user_id,
-        owner_workspace_id=entry.workspace_id,
-        asset=reversal.asset,
-        variant=reversal.variant,
-        exclude={entry.uid},
+    target = (
+        await find_active_pack(
+            tenant_id=reversal.tenant_id,
+            owner_user_id=entry.user_id,
+            owner_workspace_id=entry.workspace_id,
+            asset=reversal.asset,
+            variant=reversal.variant,
+            exclude={entry.uid},
+        )
+        if redirect
+        else None
     )
     if target is None:
         row["warning"] = "no_active_pack"
@@ -189,7 +199,9 @@ def _decide_kind(
     return kind
 
 
-async def assess(reversal: Usage, consumption: UsageConsumption) -> dict:
+async def assess(
+    reversal: Usage, consumption: UsageConsumption, *, redirect: bool = True
+) -> dict:
     """What this reversal failed to give back to one entry, and what to do."""
     entry_id = consumption.enrollment_id
     row: dict = {
@@ -206,7 +218,7 @@ async def assess(reversal: Usage, consumption: UsageConsumption) -> dict:
         return {**row, "action": "owner_decision", "why": "entry_missing"}
     row["entry_type"] = str(entry.acquisition_type)
 
-    moved = await _assess_expired(reversal, consumption, entry, row)
+    moved = await _assess_expired(reversal, consumption, entry, row, redirect=redirect)
     if moved is not None:
         return moved
 
@@ -279,10 +291,23 @@ async def _apply(reversal: Usage, entry_id: str, run_id: str) -> dict:
         # is trusted.
         fresh = await Usage.find_one({"uid": reversal.uid})
         consumption = next(c for c in fresh.consumptions if c.enrollment_id == entry_id)
-        row = await assess(fresh, consumption)
-        if row["action"] != REPAIR:
-            return {**row, "applied": False}
+        # The chosen pack is checked again right before anything is written;
+        # a pack that expired meanwhile is replaced (3 tries), then the
+        # original pack is repaired. Best-effort: it can still expire between
+        # this check and the write, which the verification below reports.
+        for redirect in (True, True, True, False):
+            row = await assess(fresh, consumption, redirect=redirect)
+            if row.get("kind") != ACTIVE_PACK or await pack_is_active(
+                fresh.tenant_id, row["target"]
+            ):
+                break
         entry = await Enrollment.find_one({"uid": entry_id})
+        if row["action"] != REPAIR:
+            if row.get("why") == "already_repaired" and entry is not None:
+                # A repair saved by an earlier run that stopped before closing
+                # the credit entry is finished now.
+                await close_credit_entry(entry)
+            return {**row, "applied": False}
         key = repair_key(fresh, entry_id)
         meta = {"charge": fresh.uid, "entry": entry_id, "repair": run_id}
         kind = row["kind"]
@@ -322,6 +347,9 @@ async def _apply(reversal: Usage, entry_id: str, run_id: str) -> dict:
                 fresh.asset,
                 Decimal(row["missing"]),
             )
+        # Closed BEFORE the repair usage is saved: a crash in between leaves a
+        # closed entry (harmless), never restored credit that can be spent.
+        await close_credit_entry(entry)
         fix = Usage(
             tenant_id=fresh.tenant_id,
             user_id=fresh.user_id,
@@ -350,7 +378,6 @@ async def _apply(reversal: Usage, entry_id: str, run_id: str) -> dict:
             await fix.save()
         except DuplicateKeyError:
             return {**row, "applied": False, "why": "already_repaired"}
-        await close_credit_entry(entry)
         # Checked in the database (the source of truth) and as the product
         # reads it (cache first): a failed cache write leaves the old leftover
         # cached until its expiry, so that reads as "repaired_unverified".
@@ -360,6 +387,9 @@ async def _apply(reversal: Usage, entry_id: str, run_id: str) -> dict:
         verified = (
             _quota(stored, fresh.asset) == want and _quota(seen, fresh.asset) == want
         )
+        if kind == ACTIVE_PACK:
+            # Coins on a pack that cannot be drawn from are not repaired.
+            verified = verified and await pack_is_active(fresh.tenant_id, holder.uid)
         return {**row, "applied": True, "repair_usage": fix.uid, "verified": verified}
 
 

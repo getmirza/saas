@@ -2,7 +2,8 @@
 The owner's three rules for refunds that cannot simply restore a debt (saas PR #11).
 
 1. A charge already on an issued invoice: the invoice and the debt stay as they
-   are. A credit note reduces the NEXT invoice of that user, once.
+   are; it is recorded and flagged for a manual credit (credit notes come in
+   a later PR).
 2. A charge the user already paid: the coins go to the user's wallet as
    available coins (no money moves).
 3. A pack that expired: the active pack of the user gets the coins; with no
@@ -86,7 +87,7 @@ async def test_refund_of_an_invoiced_charge_is_recorded_and_flagged(
     [warning] = [m for m in messages if "usage.cancel_manual_credit_needed" in m]
     assert response.headers["X-Trace-ID"] in warning
     assert invoice.uid in warning
-    # No credit-note collection, no invoice change on a repeat cancel.
+    # A repeat cancel changes nothing.
     await _cancel(authenticated_client, usage)
     assert (await _snapshot(tenant))[1] == Decimal("4.5")
 
