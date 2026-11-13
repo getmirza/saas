@@ -239,7 +239,9 @@ async def test_cancel_of_a_paid_credit_charge_does_not_make_its_coins_free(
 
     entry = usage.consumptions[0].enrollment_id
     unpaid = reversal["meta_data"]["refund_not_given_back"]
-    assert {k: Decimal(v) for k, v in unpaid.items()} == {entry: Decimal("4.5")}
+    assert {k: (Decimal(v["amount"]), v["reason"]) for k, v in unpaid.items()} == {
+        entry: (Decimal("4.5"), "paid")
+    }
     assert entry not in {c.enrollment_id for c in again.consumptions}
     assert (await _snapshot(tenant))[1] == Decimal("4.5")
 
@@ -256,7 +258,9 @@ async def test_cancel_of_a_partly_paid_credit_charge_clears_the_rest(
 
     entry = usage.consumptions[0].enrollment_id
     unpaid = reversal["meta_data"]["refund_not_given_back"]
-    assert {k: Decimal(v) for k, v in unpaid.items()} == {entry: Decimal(1)}
+    assert {k: (Decimal(v["amount"]), v["reason"]) for k, v in unpaid.items()} == {
+        entry: (Decimal(1), "paid")
+    }
     assert (await _snapshot(tenant))[1] == Decimal(0)
     # Spending again on the same coins is a new debt, never a free one.
     again = await _charge(tenant, "3.5", 95111)
@@ -323,3 +327,197 @@ async def test_cancel_returns_coins_to_the_pack_even_after_it_expired(
         Decimal(2)
     ]
     assert (await _snapshot(tenant))[0] == Decimal(0)
+
+
+@pytest.mark.asyncio
+async def test_a_refunded_credit_entry_stays_closed_after_a_payment(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    """
+    Review P1-A: charge, cancel, then any payment marks the entry paid.
+
+    A paid credit entry is drawable while open, and drawing from a paid entry
+    creates no debt. The refund closes the entry, so new usage is new debt.
+    """
+    usage = await _charge(tenant, "4.5", 95201)
+    await _cancel(authenticated_client, usage)
+    await _settle(tenant, "1")
+
+    again = await _charge(tenant, "4.5", 95202)
+
+    entry = usage.consumptions[0].enrollment_id
+    assert entry not in {c.enrollment_id for c in again.consumptions}
+    assert (await _snapshot(tenant))[1] == Decimal("4.5")
+
+
+@pytest.mark.asyncio
+async def test_a_team_payment_waits_for_a_refund_in_progress(
+    authenticated_client: httpx.AsyncClient,
+    tenant: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Review P1-B: another member pays the team debt while a refund is running.
+
+    The payment holds the workspace lock, so the refund now takes it too: the
+    payment waits, then finds no debt; the refunded coins are never free.
+    """
+    from apps.billing.settlement import settle_borrowed_debt
+    from apps.usage.services import record_usage
+
+    workspace = uid(95299)
+    usage = await _charge(tenant, "4.5", 95203, workspace_id=workspace)
+    entry = usage.consumptions[0].enrollment_id
+    reading = asyncio.Event()
+    resume = asyncio.Event()
+    original = Enrollment.get_leftover_bundles
+
+    async def paused(enrollment: Enrollment) -> list[Bundle]:
+        bundles = await original(enrollment)
+        if enrollment.uid == entry and asyncio.current_task().get_name() == "cancel":
+            reading.set()
+            await resume.wait()
+        return bundles
+
+    monkeypatch.setattr(Enrollment, "get_leftover_bundles", paused)
+    cancel = asyncio.create_task(_cancel(authenticated_client, usage), name="cancel")
+    await asyncio.wait_for(reading.wait(), 2)
+    paying = asyncio.create_task(
+        settle_borrowed_debt(
+            tenant_id=tenant,
+            user_id=uid(95298),
+            workspace_id=workspace,
+            asset="coin",
+            amount=Decimal("4.5"),
+        )
+    )
+    await asyncio.sleep(0.3)
+    assert not paying.done()  # the payment waits for the refund
+
+    resume.set()
+    await cancel
+    assert await asyncio.wait_for(paying, 5) == Decimal(0)
+
+    await record_usage(
+        tenant_id=tenant,
+        user_id=USER,
+        workspace_id=workspace,
+        asset="coin",
+        amount=Decimal("4.5"),
+        borrow=True,
+        idempotency_key=uid(95204),
+    )
+    team = await build_billing_snapshot(
+        tenant_id=tenant, workspace_id=workspace, asset="coin"
+    )
+    assert team.outstanding_debt == Decimal("4.5")
+    for row in await Enrollment.find({"workspace_id": workspace}).to_list():
+        await row.delete()
+    for row in await Usage.find({"workspace_id": workspace}).to_list():
+        await row.delete()
+
+
+async def _invoice_of(usage: Usage) -> tuple[Enrollment, object]:
+    from apps.billing.invoice_models import Invoice
+
+    entry = await Enrollment.find_one({"uid": usage.consumptions[0].enrollment_id})
+    return entry, await Invoice.find_one({"uid": entry.invoice_id})
+
+
+@pytest.fixture
+async def no_invoices(tenant: str) -> AsyncGenerator[None]:
+    from apps.billing.invoice_models import Invoice
+
+    for row in await Invoice.find({"tenant_id": tenant, "user_id": USER}).to_list():
+        await row.delete()
+    yield
+    for row in await Invoice.find({"tenant_id": tenant, "user_id": USER}).to_list():
+        await row.delete()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_invoices")
+async def test_a_refund_of_an_invoiced_charge_keeps_debt_and_invoice_equal(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    """
+    Review P1-D: the charge is already on a pending invoice.
+
+    Lowering the debt alone would leave the invoice asking for coins no longer
+    owed. Until the owner chooses (credit note or lower invoice), the refund
+    changes neither and records the amount as kept, with the invoice.
+    """
+    from apps.billing.invoice_services import issue_monthly_invoices
+
+    usage = await _charge(tenant, "4.5", 95205)
+    await issue_monthly_invoices(tenant_id=tenant, force=True)
+    entry, invoice = await _invoice_of(usage)
+    assert invoice.coin_amount == Decimal("4.5")
+
+    reversal = await _cancel(authenticated_client, usage)
+
+    kept = reversal["meta_data"]["refund_not_given_back"][entry.uid]
+    assert kept == {"amount": "4.5", "reason": "invoiced", "invoice_id": invoice.uid}
+    entry, invoice = await _invoice_of(usage)
+    assert invoice.coin_amount == (await _snapshot(tenant))[1] == Decimal("4.5")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_invoices")
+async def test_an_invoice_run_and_a_refund_never_interleave(
+    authenticated_client: httpx.AsyncClient,
+    tenant: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Review: an invoice run read the debt, then a refund cleared it, then the
+    run billed the old debt. The run now holds the scope lock: the refund
+    waits, sees the invoice, and keeps debt and invoice equal.
+    """
+    from apps.billing import invoice_services
+
+    usage = await _charge(tenant, "4.5", 95206)
+    reading = asyncio.Event()
+    resume = asyncio.Event()
+    original = invoice_services.debt_by_enrollment
+
+    async def paused(**kwargs: object) -> list:
+        debts = await original(**kwargs)
+        reading.set()
+        await resume.wait()
+        return debts
+
+    monkeypatch.setattr(invoice_services, "debt_by_enrollment", paused)
+    issuing = asyncio.create_task(
+        invoice_services.issue_monthly_invoices(tenant_id=tenant, force=True)
+    )
+    await asyncio.wait_for(reading.wait(), 2)
+    cancel = asyncio.create_task(_cancel(authenticated_client, usage))
+    await asyncio.sleep(0.3)
+    assert not cancel.done()  # the refund waits for the invoice run
+
+    resume.set()
+    await issuing
+    reversal = await cancel
+
+    entry, invoice = await _invoice_of(usage)
+    assert invoice.coin_amount == (await _snapshot(tenant))[1] == Decimal("4.5")
+    kept = reversal["meta_data"]["refund_not_given_back"][entry.uid]
+    assert (kept["reason"], kept["amount"]) == ("invoiced", "4.5")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_invoices")
+async def test_a_refund_before_the_invoice_run_is_not_billed(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    from apps.billing.invoice_models import Invoice
+    from apps.billing.invoice_services import issue_monthly_invoices
+
+    usage = await _charge(tenant, "4.5", 95207)
+    await _cancel(authenticated_client, usage)
+
+    await issue_monthly_invoices(tenant_id=tenant, force=True)
+
+    assert await Invoice.find({"tenant_id": tenant, "user_id": USER}).count() == 0
+    assert (await _snapshot(tenant))[1] == Decimal(0)

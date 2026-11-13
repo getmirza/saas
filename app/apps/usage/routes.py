@@ -1,6 +1,5 @@
 import logging
 from datetime import datetime
-from decimal import Decimal
 
 from fastapi import Request
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
@@ -11,61 +10,17 @@ from usso import UserData
 
 from apps.config.models import Configuration
 from apps.enrollment.models import Enrollment
-from apps.enrollment.schemas import AcquisitionType, Bundle
 from utils.access import own_ids, require_own_or_scope, require_scope
 from utils.not_found import NotFoundIs404Mixin
 
 from . import usage_lock
 from .actor import usage_actor
 from .models import Usage
+from .refunds import close_credit_entry, refund_entry
 from .schemas import UsageConsumption, UsageCreateSchema, UsageSchema
 from .services import record_usage
 
 logger = logging.getLogger(__name__)
-
-
-def give_back(
-    leftover: list[Bundle], enrollment: Enrollment, asset: str, amount: Decimal
-) -> tuple[list[Bundle], Decimal]:
-    """
-    Return ``amount`` of ``asset`` to an enrollment's leftover bundles.
-
-    A usage draws from the first bundle of the asset (``use_enrollment_quota``),
-    so only that bundle gets the amount back. When the usage emptied the entry,
-    the asset has no bundle left: a credit (borrowed) entry stores ``[]``, and a
-    bundle drained below the amount is dropped. The bundle is then put back,
-    shaped like the granted one; otherwise the reversal is saved but the
-    balance and the debt do not change.
-
-    The leftover never grows past what was granted, minus, on a credit entry,
-    what the user already paid of it (``settled_debt``). Coins already paid are not
-    put back on the entry, where they could be spent again without a new debt;
-    they are returned as the second value, for the caller to record.
-    """
-    leftover = [bundle.model_copy() for bundle in leftover]
-    granted = sum((b.quota for b in enrollment.bundles if b.asset == asset), Decimal(0))
-    # On a credit entry ``settled_debt`` is what the user paid of it. A pack
-    # bought while in debt also stores ``settled_debt`` (the debt it paid off),
-    # but its bundles already hold only the rest, so it is not subtracted.
-    settled = (
-        Decimal(str((enrollment.meta_data or {}).get("settled_debt", "0")))
-        if enrollment.acquisition_type == AcquisitionType.borrowed
-        else Decimal(0)
-    )
-    current = sum((b.quota for b in leftover if b.asset == asset), Decimal(0))
-    given = min(amount, max(Decimal(0), granted - settled - current))
-    if given > 0:
-        for bundle in leftover:
-            if bundle.asset == asset:
-                bundle.quota += given
-                break
-        else:
-            shape = next(
-                (b for b in enrollment.bundles if b.asset == asset),
-                Bundle(asset=asset, quota=0),
-            )
-            leftover.append(shape.model_copy(update={"quota": given}))
-    return leftover, amount - given
 
 
 class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
@@ -281,9 +236,14 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
         cancel_key = f"cancel:{item.uid}"
         # A refund rewrites leftovers too, so it waits for usages on the same
         # coins (and they for it) instead of racing them.
+        # The workspace key makes a payment by another member of the team (which
+        # holds the workspace key, not this user's) wait too, and so does an
+        # invoice run for the scope (invoice_services).
         lock_keys = {f"{user.tenant_id}:user:{item.user_id}"} | {
             f"{user.tenant_id}:enrollment:{c.enrollment_id}" for c in item.consumptions
         }
+        if item.workspace_id:
+            lock_keys.add(f"{user.tenant_id}:workspace:{item.workspace_id}")
         async with usage_lock.hold(lock_keys):
             return await self._reverse(user, item, cancel_key, cancelled_by)
 
@@ -303,7 +263,7 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             return existing
 
         cancel_consumptions = []
-        not_given_back: dict[str, str] = {}
+        not_given_back: dict[str, dict[str, str]] = {}
         enrollment_ids = [c.enrollment_id for c in item.consumptions]
         enrollments = await Enrollment.find({
             "uid": {"$in": enrollment_ids},
@@ -315,14 +275,17 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             enrollment = enrollments_by_id.get(consumption.enrollment_id)
             if not enrollment:
                 continue
-            leftover_bundles, unreturned = give_back(
+            leftover_bundles, kept = refund_entry(
                 await enrollment.get_leftover_bundles(),
                 enrollment,
                 item.asset,
                 consumption.amount,
             )
-            if unreturned > 0:
-                not_given_back[enrollment.uid] = str(unreturned)
+            if kept:
+                not_given_back[enrollment.uid] = kept
+            # Closed before the reversal is saved: a crash in between leaves a
+            # closed entry (harmless), never refunded coins that can be spent.
+            await close_credit_entry(enrollment)
             new_consumption = UsageConsumption(
                 enrollment_id=enrollment.uid,
                 amount=-consumption.amount,
@@ -332,7 +295,7 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
 
         if not_given_back:
             logger.warning(
-                "usage.cancel_paid_part usage=%s user=%s entries=%s",
+                "usage.cancel_not_given_back usage=%s user=%s entries=%s",
                 item.uid,
                 item.user_id[:8],
                 not_given_back,
@@ -345,8 +308,8 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             asset=item.asset,
             amount=item.amount,
             variant=item.variant,
-            # Coins the user had already paid for are not on any entry; the
-            # reversal names them so they can be paid back.
+            # Coins already paid, or already on an invoice, are not given back
+            # here; the reversal names them, with the reason, for the owner.
             meta_data=(
                 {**(item.meta_data or {}), "refund_not_given_back": not_given_back}
                 if not_given_back
