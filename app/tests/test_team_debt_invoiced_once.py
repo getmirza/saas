@@ -357,3 +357,76 @@ async def test_unsettled_debt_on_a_closed_invoice_is_billed_anew(
 
     assert result["issued"] == 1
     assert sorted(i.coin_amount for i in await _invoices(tenant_id)) == [2, 2]
+
+
+def _interrupt_first_tagging(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the run stop after an invoice is saved but before its debt is tagged."""
+    from apps.billing import invoice_services
+
+    async def stop(  # ruff: ignore[unused-async] -- stands in for an async function
+        *_args: object, **_kwargs: object
+    ) -> None:
+        monkeypatch.undo()  # only the first run is interrupted
+        raise RuntimeError("interrupted")
+
+    monkeypatch.setattr(invoice_services, "_bill_debt", stop)
+
+
+async def _tags(tenant: str) -> dict[str, str | None]:
+    return {
+        e.user_id + ":" + str(e.workspace_id): e.invoice_id
+        for e in await Enrollment.find({"tenant_id": tenant}).to_list()
+    }
+
+
+@pytest.mark.asyncio
+async def test_interrupted_team_run_does_not_tag_the_owners_personal_debt(
+    tenant_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Member M owes 4 in team U; user U owes 7 in the personal workspace U.
+    member, owner = f"member-{uuid4()}", f"owner-{uuid4()}"
+    await _borrow(tenant_id, member, "4", workspace=owner)
+    await _borrow(tenant_id, owner, "7", workspace=owner)
+    _interrupt_first_tagging(monkeypatch)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        await issue_monthly_invoices(
+            reference=REFERENCE, tenant_id=tenant_id, force=True
+        )
+
+    await issue_monthly_invoices(reference=REFERENCE, tenant_id=tenant_id, force=True)
+    again = await issue_monthly_invoices(
+        reference=NEXT_MONTH, tenant_id=tenant_id, force=True
+    )
+
+    assert again["issued"] == 0
+    invoices = await _invoices(tenant_id)
+    assert _billed(invoices) == {owner: Decimal(4), None: Decimal(7)}
+    team = next(i for i in invoices if i.workspace_id == owner)
+    tags = await _tags(tenant_id)
+    assert tags[f"{member}:{owner}"] == team.uid
+    assert tags[f"{owner}:{owner}"] != team.uid
+
+
+@pytest.mark.asyncio
+async def test_interrupted_personal_run_does_not_tag_team_debt(
+    tenant_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user, team = f"user-{uuid4()}", f"ws-{uuid4()}"
+    await _borrow(tenant_id, user, "7")
+    await _borrow(tenant_id, user, "4", workspace=team)
+    _interrupt_first_tagging(monkeypatch)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        await issue_monthly_invoices(
+            reference=REFERENCE, tenant_id=tenant_id, force=True
+        )
+
+    await issue_monthly_invoices(reference=REFERENCE, tenant_id=tenant_id, force=True)
+    again = await issue_monthly_invoices(
+        reference=NEXT_MONTH, tenant_id=tenant_id, force=True
+    )
+
+    assert again["issued"] == 0
+    invoices = await _invoices(tenant_id)
+    assert _billed(invoices) == {None: Decimal(7), team: Decimal(4)}
+    personal = next(i for i in invoices if i.workspace_id is None)
+    assert (await _tags(tenant_id))[f"{user}:{team}"] != personal.uid

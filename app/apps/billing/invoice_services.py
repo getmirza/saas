@@ -62,6 +62,9 @@ def _scope_query(scope: _DebtScope) -> dict[str, object]:
     }
     if scope.workspace_id:
         query["workspace_id"] = scope.workspace_id
+        # Same classification as _scope_workspace: a user's own workspace is
+        # that user's personal debt, never part of the team's.
+        query["user_id"] = {"$ne": scope.workspace_id}
     else:
         # Personal debt only: a member's team debt belongs to the team's scope.
         query["user_id"] = scope.user_id
