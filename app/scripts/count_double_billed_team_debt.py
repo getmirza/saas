@@ -1,0 +1,162 @@
+# ruff: file-ignore[any-type, complex-structure, print]  -- one-off CLI: prints its result, duck-typed db
+"""
+Dry-run count of issued invoices that carry a member's team debt a second time.
+
+READ ONLY: this script only calls ``find`` on the ``invoice`` and ``enrollment``
+collections. It never writes, updates or deletes. Point ``--mongo-uri`` (or the
+``MONGO_URI`` variable) at a database user that has the ``read`` role only.
+
+Before the fix, a member with team debt also got a personal invoice
+(``workspace_id`` empty) that included the member's team enrollments, while the
+team (workspace) invoice carried them too. An issued personal invoice is a
+candidate when, for the same period, the member has borrowed coin enrollments
+in a workspace that also has an invoice, created before the personal invoice.
+
+The exact duplicated amount cannot be rebuilt from stored data (the debt of
+each enrollment at issue time is not kept). So the script reports an upper
+bound per invoice: the lower of the invoice's coins and the member's team
+borrowed coin quota. Treat totals as "at most".
+
+Output holds counts and totals only. User ids appear nowhere; ``--show-hashes``
+adds a short salted hash per candidate for cross-checking.
+
+Usage:
+    MONGO_URI=... uv run python scripts/count_double_billed_team_debt.py \
+        --database saas [--tenant-id T] [--show-hashes]
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import sys
+from collections import defaultdict
+from decimal import Decimal
+from typing import Any
+
+
+def _dec(value: Any) -> Decimal:
+    if value is None:
+        return Decimal(0)
+    return Decimal(str(getattr(value, "to_decimal", lambda: value)()))
+
+
+def _has_workspace(doc: dict) -> bool:
+    return bool(doc.get("workspace_id"))
+
+
+def count_double_billed(db: Any, tenant_id: str | None = None) -> dict[str, Any]:
+    scope: dict[str, Any] = {"is_deleted": False}
+    if tenant_id:
+        scope["tenant_id"] = tenant_id
+
+    invoices = list(db["invoice"].find({**scope, "asset": "coin"}))
+    team_invoice_periods = {
+        (i["tenant_id"], i["workspace_id"], i["period_jalali"])
+        for i in invoices
+        if _has_workspace(i)
+    }
+
+    team_quota: dict[tuple[str, str, str], Decimal] = defaultdict(Decimal)
+    team_first_seen: dict[tuple[str, str, str], Any] = {}
+    enrollments = db["enrollment"].find({
+        **scope,
+        "acquisition_type": "borrowed",
+        "workspace_id": {"$nin": [None, ""]},
+        "bundles.asset": "coin",
+    })
+    for enrollment in enrollments:
+        key = (
+            enrollment["tenant_id"],
+            enrollment["user_id"],
+            enrollment["workspace_id"],
+        )
+        team_quota[key] += sum(
+            (
+                _dec(b.get("quota"))
+                for b in enrollment.get("bundles", [])
+                if b.get("asset") == "coin"
+            ),
+            Decimal(0),
+        )
+        created = enrollment.get("created_at")
+        if key not in team_first_seen or (created and created < team_first_seen[key]):
+            team_first_seen[key] = created
+
+    candidates: list[dict[str, Any]] = []
+    for invoice in invoices:
+        if _has_workspace(invoice):
+            continue
+        tenant, user, period = (
+            invoice["tenant_id"],
+            invoice["user_id"],
+            invoice["period_jalali"],
+        )
+        bound = Decimal(0)
+        for (t, u, workspace), quota in team_quota.items():
+            if t != tenant or u != user:
+                continue
+            if (t, workspace, period) not in team_invoice_periods:
+                continue
+            first = team_first_seen[t, u, workspace]
+            if (
+                first is not None
+                and invoice.get("created_at")
+                and first > invoice["created_at"]
+            ):
+                continue
+            bound += quota
+        if bound > 0:
+            candidates.append({
+                "tenant_id": tenant,
+                "user_id": user,
+                "status": invoice.get("status"),
+                "coins_upper_bound": min(bound, _dec(invoice.get("coin_amount"))),
+            })
+
+    paid = [c for c in candidates if c["status"] == "paid"]
+    return {
+        "invoices_scanned": len(invoices),
+        "candidate_invoices": len(candidates),
+        "candidate_users": len({(c["tenant_id"], c["user_id"]) for c in candidates}),
+        "coins_upper_bound_total": sum(
+            (c["coins_upper_bound"] for c in candidates), Decimal(0)
+        ),
+        "paid_candidate_invoices": len(paid),
+        "paid_coins_upper_bound": sum(
+            (c["coins_upper_bound"] for c in paid), Decimal(0)
+        ),
+        "_candidates": candidates,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--mongo-uri", default=os.getenv("MONGO_URI"))
+    parser.add_argument("--database", required=True)
+    parser.add_argument("--tenant-id")
+    parser.add_argument("--show-hashes", action="store_true")
+    args = parser.parse_args()
+    if not args.mongo_uri:
+        sys.exit("Set MONGO_URI or pass --mongo-uri (read-only user).")
+
+    from pymongo import MongoClient
+
+    client = MongoClient(args.mongo_uri, readPreference="secondaryPreferred")
+    result = count_double_billed(client[args.database], args.tenant_id)
+    candidates = result.pop("_candidates")
+    for key, value in result.items():
+        print(f"{key}: {value}")
+    if args.show_hashes:
+        salt = os.urandom(8).hex()
+        hashes = sorted(
+            hashlib.sha256(f"{salt}{c['user_id']}".encode()).hexdigest()[:8]
+            for c in candidates
+        )
+        print("candidate_hashes (per-run salt):", ",".join(hashes))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

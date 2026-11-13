@@ -1,0 +1,183 @@
+"""A member's team (workspace) debt is billed once, on the team's invoice."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncGenerator
+from datetime import UTC, datetime
+from decimal import Decimal
+from uuid import uuid4
+
+import pytest
+import pytest_asyncio
+
+from apps.billing.invoice_models import Invoice
+from apps.billing.invoice_schemas import InvoiceStatus
+from apps.billing.invoice_services import issue_monthly_invoices, mark_invoice_paid
+from apps.config.models import Configuration
+from apps.enrollment.models import Enrollment
+from apps.usage.models import Usage
+from apps.usage.services import create_usage
+
+REFERENCE = datetime(2026, 3, 21, 0, 5, tzinfo=UTC)  # 1405/01/01
+NEXT_MONTH = datetime(2026, 4, 21, 0, 5, tzinfo=UTC)  # 1405/02/01
+
+
+@pytest_asyncio.fixture
+async def tenant_id() -> AsyncGenerator[str]:
+    tenant = f"tenant-{uuid4()}"
+    config = await Configuration(
+        tenant_id=tenant,
+        billing_mode="postpaid",
+        default_credit_limit=Decimal("100"),
+        coin_unit_price_irr=Decimal("1000"),
+        invoice_due_days=7,
+    ).save()
+    yield tenant
+    for model in (Usage, Enrollment, Invoice):
+        for item in await model.find({"tenant_id": tenant}).to_list():
+            await item.delete()
+    await config.delete()
+
+
+async def _borrow(
+    tenant: str, user: str, amount: str, workspace: str | None = None
+) -> None:
+    usage = await create_usage(
+        tenant_id=tenant,
+        user_id=user,
+        workspace_id=workspace,
+        asset="coin",
+        amount=Decimal(amount),
+        borrow=True,
+        idempotency_key=str(uuid4()),
+    )
+    await usage.save()
+
+
+async def _invoices(tenant: str) -> list[Invoice]:
+    return await Invoice.find({"tenant_id": tenant}).to_list()
+
+
+def _billed(invoices: list[Invoice]) -> dict[str | None, Decimal]:
+    """Coins billed per scope (workspace id, or None for personal)."""
+    billed: dict[str | None, Decimal] = {}
+    for invoice in invoices:
+        billed[invoice.workspace_id] = (
+            billed.get(invoice.workspace_id, Decimal(0)) + invoice.coin_amount
+        )
+    return billed
+
+
+@pytest.mark.asyncio
+async def test_member_with_team_and_personal_debt_bills_team_debt_once(
+    tenant_id: str,
+) -> None:
+    user, team = f"user-{uuid4()}", f"ws-{uuid4()}"
+    await _borrow(tenant_id, user, "4", workspace=team)
+    await _borrow(tenant_id, user, "1")
+
+    result = await issue_monthly_invoices(
+        reference=REFERENCE, tenant_id=tenant_id, force=True
+    )
+
+    invoices = await _invoices(tenant_id)
+    assert result["issued"] == 2
+    assert _billed(invoices) == {team: Decimal(4), None: Decimal(1)}
+    assert sum(i.coin_amount for i in invoices) == Decimal(5)
+
+
+@pytest.mark.asyncio
+async def test_only_team_debt_is_billed_once_on_the_team(tenant_id: str) -> None:
+    user, team = f"user-{uuid4()}", f"ws-{uuid4()}"
+    await _borrow(tenant_id, user, "4", workspace=team)
+
+    await issue_monthly_invoices(reference=REFERENCE, tenant_id=tenant_id, force=True)
+
+    assert _billed(await _invoices(tenant_id)) == {team: Decimal(4)}
+
+
+@pytest.mark.asyncio
+async def test_only_personal_debt_is_billed_once_on_the_member(
+    tenant_id: str,
+) -> None:
+    user = f"user-{uuid4()}"
+    await _borrow(tenant_id, user, "1")
+
+    await issue_monthly_invoices(reference=REFERENCE, tenant_id=tenant_id, force=True)
+
+    invoices = await _invoices(tenant_id)
+    assert _billed(invoices) == {None: Decimal(1)}
+    assert invoices[0].user_id == user
+
+
+@pytest.mark.asyncio
+async def test_two_members_of_one_team_are_billed_one_team_invoice(
+    tenant_id: str,
+) -> None:
+    first, second, team = f"user-{uuid4()}", f"user-{uuid4()}", f"ws-{uuid4()}"
+    await _borrow(tenant_id, first, "4", workspace=team)
+    await _borrow(tenant_id, second, "2", workspace=team)
+    await _borrow(tenant_id, first, "1")
+
+    await issue_monthly_invoices(reference=REFERENCE, tenant_id=tenant_id, force=True)
+
+    invoices = await _invoices(tenant_id)
+    assert _billed(invoices) == {team: Decimal(6), None: Decimal(1)}
+    assert len(invoices) == 2
+
+
+@pytest.mark.asyncio
+async def test_running_the_invoice_run_twice_adds_nothing(tenant_id: str) -> None:
+    user, team = f"user-{uuid4()}", f"ws-{uuid4()}"
+    await _borrow(tenant_id, user, "4", workspace=team)
+    await _borrow(tenant_id, user, "1")
+
+    await issue_monthly_invoices(reference=REFERENCE, tenant_id=tenant_id, force=True)
+    again = await issue_monthly_invoices(
+        reference=REFERENCE, tenant_id=tenant_id, force=True
+    )
+
+    assert again["issued"] == 0
+    assert _billed(await _invoices(tenant_id)) == {team: Decimal(4), None: Decimal(1)}
+
+
+@pytest.mark.asyncio
+async def test_next_month_does_not_bill_open_team_debt_again(tenant_id: str) -> None:
+    user, team = f"user-{uuid4()}", f"ws-{uuid4()}"
+    await _borrow(tenant_id, user, "4", workspace=team)
+    await _borrow(tenant_id, user, "1")
+    await issue_monthly_invoices(reference=REFERENCE, tenant_id=tenant_id, force=True)
+
+    later = await issue_monthly_invoices(
+        reference=NEXT_MONTH, tenant_id=tenant_id, force=True
+    )
+
+    assert later["issued"] == 0
+    assert _billed(await _invoices(tenant_id)) == {team: Decimal(4), None: Decimal(1)}
+
+
+@pytest.mark.asyncio
+async def test_an_invoice_already_issued_is_left_untouched(tenant_id: str) -> None:
+    user, team = f"user-{uuid4()}", f"ws-{uuid4()}"
+    await _borrow(tenant_id, user, "4", workspace=team)
+    await _borrow(tenant_id, user, "1")
+    await issue_monthly_invoices(reference=REFERENCE, tenant_id=tenant_id, force=True)
+    team_invoice = next(i for i in await _invoices(tenant_id) if i.workspace_id == team)
+    await mark_invoice_paid(invoice_id=team_invoice.uid)
+    # A real payment also settles the debt it covered.
+    await Enrollment.find({"tenant_id": tenant_id, "workspace_id": team}).update_many({
+        "$set": {"paid_at": datetime.now()}
+    })
+    before = {
+        i.uid: (i.workspace_id, i.coin_amount, i.irr_amount, i.status)
+        for i in await _invoices(tenant_id)
+    }
+
+    await issue_monthly_invoices(reference=NEXT_MONTH, tenant_id=tenant_id, force=True)
+
+    after = {
+        i.uid: (i.workspace_id, i.coin_amount, i.irr_amount, i.status)
+        for i in await _invoices(tenant_id)
+    }
+    assert after == before
+    assert after[team_invoice.uid][3] == InvoiceStatus.paid

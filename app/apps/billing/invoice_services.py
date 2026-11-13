@@ -49,7 +49,9 @@ def _scope_query(scope: _DebtScope) -> dict[str, object]:
     if scope.workspace_id:
         query["workspace_id"] = scope.workspace_id
     else:
+        # Personal debt only: a member's team debt belongs to the team's scope.
         query["user_id"] = scope.user_id
+        query["workspace_id"] = {"$in": [None, ""]}
     return query
 
 
@@ -173,7 +175,11 @@ async def issue_monthly_invoices(
                 workspace_id=scope.workspace_id,
                 asset="coin",
             )
-            if debt > 0 and enrollment.invoice_id not in open_ids
+            if debt > 0
+            and enrollment.invoice_id not in open_ids
+            # debt_by_enrollment reads a member's whole debt when no workspace
+            # is given, team debt included; the team's own scope bills that.
+            and (enrollment.workspace_id or None) == scope.workspace_id
         ]
         debt = sum((debt for _, debt in unbilled), Decimal(0))
         if debt <= 0:
