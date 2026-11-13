@@ -129,8 +129,8 @@ Trello card 61); a very slow step could overlap an invoice run, hence the pause.
 Exit codes: exit 1 = work pending (a dry run lists repairs to do) or items
 unfinished or unresolved: run again and read the rows; exit 3 = the automatic
 repair is finished but coins are STILL OWED for items listed as owner_decision
-(invoiced, gift-settled, unknown), the owner must decide; exit 0 = nothing is
-owed.
+(invoiced, gift-settled, unknown), the owner must decide.
+Exit 0 means nothing is owed.
 ================================================================================
 """
 
