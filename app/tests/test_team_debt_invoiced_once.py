@@ -1016,25 +1016,107 @@ async def test_recovery_alerts_for_a_row_the_database_says_is_paid_back_despite_
 
 
 @pytest.mark.asyncio
-async def test_a_row_list_too_big_for_the_invoice_is_not_stored(
+async def test_a_scope_with_a_row_list_too_big_is_skipped_loudly_not_issued(
     tenant_id: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    import sentry_sdk
+
     from apps.billing import invoice_services
 
+    big, small = f"big-{uuid4()}", f"small-{uuid4()}"
+    for _ in range(4):  # ~4 x 53 bytes of ids and coins > the fake 100-byte limit
+        await _borrow(tenant_id, big, "1")
+    await _borrow(tenant_id, small, "2")  # ~53 bytes: fits
     monkeypatch.setattr(invoice_services, "MAX_ROW_LIST_BYTES", 100)
-    user = f"user-{uuid4()}"
-    for _ in range(4):  # ~4 x 50 bytes of ids and coins > the fake 100-byte limit
-        await _borrow(tenant_id, user, "1")
+    sent: list[tuple] = []
+    monkeypatch.setattr(
+        sentry_sdk, "capture_message", lambda *args, **kwargs: sent.append(args)
+    )
 
+    result = await _run(tenant_id, REFERENCE)
+
+    # No invoice for the big scope, no tag, and no fallback rule; the run goes on.
+    assert (result["issued"], result["skipped"]) == (1, 1)
+    assert [i.user_id for i in await _invoices(tenant_id)] == [small]
+    rows = await Enrollment.find({"tenant_id": tenant_id, "user_id": big}).to_list()
+    assert {row.invoice_id for row in rows} == {None}
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert any(
+        "invoice.issue.row_list_too_large" in e.getMessage()
+        and tenant_id in e.getMessage()
+        and "rows=4" in e.getMessage()
+        for e in errors
+    )
+    assert sent == [("invoice.issue.row_list_too_large", "error")]
+
+    # Next run, with room: the scope is invoiced, once, with its list.
+    monkeypatch.setattr(invoice_services, "MAX_ROW_LIST_BYTES", 8_000_000)
+    again = await _run(tenant_id, REFERENCE)
+    assert again["issued"] == 1
+    big_invoice = next(i for i in await _invoices(tenant_id) if i.user_id == big)
+    assert big_invoice.coin_amount == Decimal(4)
+    assert len(big_invoice.meta_data["enrollment_ids"]) == 4
+
+
+@pytest.mark.asyncio
+async def test_a_failing_alert_blocks_tagging_and_the_scope_is_retried(
+    tenant_id: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import sentry_sdk
+
+    rows = await _crash_with_rows(tenant_id, monkeypatch, ["3", "1"])
+    await _settle(rows[0])  # 3 coins no longer owed
+    other = f"other-{uuid4()}"
+    await _borrow(tenant_id, other, "5")  # another scope, billed meanwhile
+
+    def broken(*_args: object, **_kwargs: object) -> None:
+        raise ConnectionError("sentry down")
+
+    monkeypatch.setattr(sentry_sdk, "capture_message", broken)
+
+    result = await _run(tenant_id, REFERENCE)
+
+    assert result["issued"] == 1  # the other scope still gets its invoice
+    mine = [i for i in await _invoices(tenant_id) if i.user_id != other]
+    assert len(mine) == 1  # no second invoice for the interrupted scope
+    for row in rows:  # nothing was tagged: the alert is part of the decision
+        assert (await Enrollment.get_by_uid(row.uid)).invoice_id is None
+    assert "invoice.recovery.alert_failed" in caplog.text
+
+    monkeypatch.undo()  # Sentry is back
+    await _run(tenant_id, REFERENCE)
+
+    assert (await Enrollment.get_by_uid(rows[1].uid)).invoice_id == mine[0].uid
+    assert (await Enrollment.get_by_uid(rows[0].uid)).invoice_id is None
+    assert [w["coins"] for w in _not_owed_warnings(caplog)][-1] == "3"
+
+
+@pytest.mark.asyncio
+async def test_a_partial_repayment_is_alerted_before_the_row_is_tagged(
+    tenant_id: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import sentry_sdk
+
+    rows = await _crash_with_rows(tenant_id, monkeypatch, ["3", "1"])
+    await rows[0].set({"meta_data": {"settled_debt": "1"}})  # 2 of 3 still owed
+
+    def broken(*_args: object, **_kwargs: object) -> None:
+        raise ConnectionError("sentry down")
+
+    monkeypatch.setattr(sentry_sdk, "capture_message", broken)
+    await _run(tenant_id, REFERENCE)
+    assert (await Enrollment.get_by_uid(rows[0].uid)).invoice_id is None  # not tagged
+
+    monkeypatch.undo()
+    await _run(tenant_id, REFERENCE)
     await _run(tenant_id, REFERENCE)
 
     (invoice,) = await _invoices(tenant_id)
-    assert "enrollment_ids" not in (invoice.meta_data or {})  # old attach rule
-    assert "invoice.issue.row_list_skipped" in caplog.text
-    rows = await Enrollment.find({"tenant_id": tenant_id}).to_list()
-    assert {row.invoice_id for row in rows} == {invoice.uid}  # still tagged
-    await _run(tenant_id, NEXT_MONTH)
-    assert len(await _invoices(tenant_id)) == 1
+    assert (await Enrollment.get_by_uid(rows[0].uid)).invoice_id == invoice.uid
+    delivered = [w for w in _not_owed_warnings(caplog) if w["over_debt"] == "1"]
+    assert len(delivered) >= 2  # failed attempt, then the delivered one
+    # Once tagged the row is not looked at again: no further alerts (documented).
+    assert _not_owed_warnings(caplog)[-1]["over_debt"] == "1"
 
 
 @pytest.mark.asyncio

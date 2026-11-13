@@ -22,9 +22,21 @@ TEHRAN: Final = pytz.timezone("Asia/Tehran")
 DEFAULT_COIN_UNIT_PRICE_IRR: Final = Decimal("1000")
 DEFAULT_INVOICE_DUE_DAYS: Final = 10
 logger = logging.getLogger(__name__)
-# The row lists live inside the invoice document (16 MiB in MongoDB). Above this
-# size they are not stored and the old attach rule is used for that invoice.
+# The row lists live inside the invoice document (16 MiB in MongoDB). A scope
+# whose lists would be larger is not invoiced in that run (see RowListTooLarge).
 MAX_ROW_LIST_BYTES: int = 8_000_000
+
+
+class RowListTooLarge(Exception):  # ruff: ignore[error-suffix-on-exception-name] -- reads as a condition, not a failure
+    """The invoice's row lists would not fit; the scope is skipped, loudly."""
+
+    def __init__(self, rows: int, size: int) -> None:
+        super().__init__(f"{rows} rows, about {size} bytes")
+        self.rows, self.size = rows, size
+
+
+class AlertFailed(Exception):  # ruff: ignore[error-suffix-on-exception-name]
+    """The row_not_owed alert could not be delivered; nothing was tagged."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -335,8 +347,13 @@ def _alert_rows_not_owed(
     """
     Alert that an invoice holds coins of debt that no longer exists.
 
+    Part of the decision, not a side effect: the caller tags only after this
+    returns. If the Sentry/Glitchtip capture fails it raises ``AlertFailed``,
+    nothing is tagged, and the next run alerts again.
+
     Operator step: search the logs, or the Sentry/Glitchtip issue, for
-    ``invoice.recovery.row_not_owed`` and credit the customer by hand. Ids of
+    ``invoice.recovery.row_not_owed`` (fingerprint ``[invoice.recovery.row_not_owed,
+    <invoice uid>]``, stable per invoice) and credit the customer by hand. Ids of
     the invoice and tenant, counts and coins only: no user content. There is
     no metrics library in this service; alert rules read the log line.
     """
@@ -363,8 +380,49 @@ def _alert_rows_not_owed(
             scope.set_extra("over_debt", str(over_debt))
             scope.fingerprint = ["invoice.recovery.row_not_owed", invoice.uid]
             sentry_sdk.capture_message("invoice.recovery.row_not_owed", "warning")
+    except Exception as exc:
+        raise AlertFailed(invoice.uid) from exc
+
+
+def _alert_row_list_too_large(
+    scope: _DebtScope, period: str, big: RowListTooLarge
+) -> None:
+    """
+    Error: a scope was not invoiced because its row list would not fit.
+
+    The debt stays uninvoiced and this repeats every run until someone acts
+    (no double billing, only a loud delay). Fingerprint
+    ``[invoice.issue.row_list_too_large, tenant, scope]``. Ids and counts only.
+    """
+    where = (
+        f"workspace:{scope.workspace_id}"
+        if scope.workspace_id
+        else f"user:{scope.user_id}"
+    )
+    logger.error(
+        "invoice.issue.row_list_too_large tenant=%s scope=%s period=%s "
+        "rows=%d bytes=%d",
+        scope.tenant_id,
+        where,
+        period,
+        big.rows,
+        big.size,
+    )
+    try:
+        import sentry_sdk
+
+        with sentry_sdk.new_scope() as sentry_scope:
+            sentry_scope.set_tag("tenant", scope.tenant_id)
+            sentry_scope.set_tag("scope", where)
+            sentry_scope.set_extra("rows", big.rows)
+            sentry_scope.fingerprint = [
+                "invoice.issue.row_list_too_large",
+                scope.tenant_id,
+                where,
+            ]
+            sentry_sdk.capture_message("invoice.issue.row_list_too_large", "error")
     except Exception:
-        logger.debug("sentry alert for row_not_owed failed", exc_info=True)
+        logger.debug("sentry error event for row_list_too_large failed", exc_info=True)
 
 
 async def _tag_rows(invoice: Invoice, rows: list[Enrollment]) -> None:
@@ -412,32 +470,23 @@ async def _bill_debt(
     await _bill_debt_by_ids(enrollment_ids, invoice_id, due_date)
 
 
-def _row_lists(
-    scope: _DebtScope, period: str, covered: list[tuple[str, str]]
-) -> dict | None:
+def _row_lists(covered: list[tuple[str, str]]) -> dict:
     """
     The compact row lists stored with a new invoice: ids and coins as two
-    parallel lists (no per-row dicts). Above ``MAX_ROW_LIST_BYTES`` nothing is
-    stored, so the invoice stays far below MongoDB's 16 MiB limit; recovery then
-    uses the old attach rule for it.
+    parallel lists (no per-row dicts). Above ``MAX_ROW_LIST_BYTES`` it raises
+    ``RowListTooLarge``: the scope is not invoiced in this run, because an
+    invoice without its list could not be completed safely after a stop.
     """
     size = sum(len(uid) + len(coins) + 16 for uid, coins in covered)
     if size > MAX_ROW_LIST_BYTES:
-        logger.warning(
-            "invoice.issue.row_list_skipped tenant=%s period=%s rows=%d bytes=%d",
-            scope.tenant_id,
-            period,
-            len(covered),
-            size,
-        )
-        return None
+        raise RowListTooLarge(len(covered), size)
     return {
         COVERED_IDS_KEY: [uid for uid, _ in covered],
         COVERED_COINS_KEY: [coins for _, coins in covered],
     }
 
 
-async def issue_monthly_invoices(
+async def issue_monthly_invoices(  # ruff: ignore[complex-structure] -- one loop over scopes
     *,
     reference: datetime | None = None,
     tenant_id: str | None = None,
@@ -452,8 +501,19 @@ async def issue_monthly_invoices(
     configurations: dict[str, Configuration | None] = {}
     for scope in await _debt_scopes(tenant_id):
         open_invoices = await _open_invoices(scope)
-        for open_invoice in reversed(open_invoices):  # oldest first
-            await _complete_interrupted_tagging(open_invoice)
+        try:
+            for open_invoice in reversed(open_invoices):  # oldest first
+                await _complete_interrupted_tagging(open_invoice)
+        except AlertFailed:
+            # Not tagged, so not safe to bill this scope again: skip it, retry
+            # next run, and go on with the other scopes.
+            logger.exception(
+                "invoice.recovery.alert_failed tenant=%s period=%s; scope skipped",
+                scope.tenant_id,
+                period,
+            )
+            result["skipped"] += 1
+            continue
         if open_invoices and _covered_ids(open_invoices[0]) is None:
             # Issued before invoices kept their row ids.
             await _attach_untagged_debt(scope, open_invoices[0])
@@ -510,6 +570,12 @@ async def issue_monthly_invoices(
         due_date = (issue_time + timedelta(days=due_days)).replace(tzinfo=None)
         covered = [(enrollment.uid, str(row_debt)) for enrollment, row_debt in unbilled]
         try:
+            row_lists = _row_lists(covered)
+        except RowListTooLarge as too_large:
+            _alert_row_list_too_large(scope, period, too_large)
+            result["skipped"] += 1
+            continue
+        try:
             invoice = await Invoice(
                 tenant_id=scope.tenant_id,
                 user_id=scope.user_id,
@@ -518,7 +584,7 @@ async def issue_monthly_invoices(
                 coin_amount=debt,
                 irr_amount=(debt * rate).quantize(Decimal("1")),
                 due_date=due_date,
-                meta_data=_row_lists(scope, period, covered),
+                meta_data=row_lists,
             ).save()
         except DuplicateKeyError:
             # An overlapping run saved this scope's invoice first. Its invoice
