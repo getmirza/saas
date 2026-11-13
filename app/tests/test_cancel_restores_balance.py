@@ -29,18 +29,13 @@ USER = uid(95001)
 
 
 async def _clean(tenant_id: str) -> None:
-    from apps.billing.invoice_models import CreditNote, Invoice
+    from apps.billing.invoice_models import Invoice
 
     for invoice in await Invoice.find({
         "tenant_id": tenant_id,
         "user_id": USER,
     }).to_list():
         await invoice.delete()
-    for note in await CreditNote.find({
-        "tenant_id": tenant_id,
-        "user_id": USER,
-    }).to_list():
-        await note.delete()
     for usage in await Usage.find({"tenant_id": tenant_id, "user_id": USER}).to_list():
         await usage.delete()
     for item in await Enrollment.find({
@@ -458,8 +453,8 @@ async def test_a_refund_of_an_invoiced_charge_keeps_debt_and_invoice_equal(
     Review P1-D: the charge is already on a pending invoice.
 
     Lowering the debt alone would leave the invoice asking for coins no longer
-    owed. Owner rule 1: the refund changes neither the invoice nor the debt;
-    a credit note lowers the next invoice.
+    owed. The refund changes neither the invoice nor the debt; it is recorded
+    and flagged for a manual credit (credit notes come in a later PR).
     """
     from apps.billing.invoice_services import issue_monthly_invoices
 
@@ -471,7 +466,7 @@ async def test_a_refund_of_an_invoiced_charge_keeps_debt_and_invoice_equal(
     reversal = await _cancel(authenticated_client, usage)
 
     kept = reversal["meta_data"]["refund_not_given_back"][entry.uid]
-    assert kept["given_as"] == "credit_note"  # owner rule 1, see test_refund_rules
+    assert kept["manual_credit_needed"] == "true"  # see test_refund_rules
     assert (kept["amount"], kept["reason"], kept["invoice_id"]) == (
         "4.5",
         "invoiced",

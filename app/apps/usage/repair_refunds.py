@@ -11,22 +11,26 @@ default: it prints one JSON line per entry and a summary, and writes nothing.
     python -m apps.usage.repair_refunds --days 45
     python -m apps.usage.repair_refunds --days 45 --apply --invoices-paused
 
-The repair follows the owner's three rules, the same as the cancel route
+The repair follows the same rules as the cancel route
 (``apps.usage.refunds``), one ``kind`` per item:
 - ``clear_debt``: an unpaid credit charge or an emptied pack gets its coins
   back (a new usage of amount 0 holds the corrected leftover; append-only). The
   part of a credit charge the user already paid goes to the wallet.
-- ``credit_note``: the charge is on an issued invoice. Invoice and debt stay;
-  a credit note lowers the user's next invoice.
 - ``wallet``: the charge is paid. A gifted pack gives the coins back.
-- ``active_pack``: the refund went to a pack that had expired. The user's active
-  pack expiring soonest gets the coins (a usage of amount 0). With no active
-  pack the original pack is repaired as before, with ``warning: no_active_pack``.
+- ``active_pack``: the refund went to a pack that had expired. An active pack
+  of the same billing owner (team or personal), expiring soonest, gets the
+  coins (a usage of amount 0). With none the original pack is repaired as
+  before, with ``warning: no_active_pack``.
+- A charge on an issued invoice is NOT repaired: it is listed as
+  ``owner_decision`` / ``invoiced`` with the invoice id, for a manual credit.
+The wallet pack uses the SAME key as the live cancel
+(``refund-paid:cancel:<charge>:<entry>``), so a refund the live cancel already
+made is recognised and never made twice; a smaller earlier wallet is topped up.
 Each item is re-checked under the usage lock of its scope and entry; a
 ``clear_debt`` also needs the reversal to be the latest usage on the entry
 (otherwise a later usage already built on its leftover; repairing would rewrite
-history). The repair key ``refund-repair:<reversal>:<entry>`` is unique (usage,
-credit note and wallet pack all carry it), so a rerun or a crash-and-retry never
+history). The usage of a repair has the unique key
+``refund-repair:<reversal>:<entry>``, so a rerun or a crash-and-retry never
 repairs twice. A credit entry is closed after its repair, and a corrected
 leftover is read back (cache first) and checked.
 
@@ -49,14 +53,13 @@ from decimal import Decimal
 from pymongo import DESCENDING
 from pymongo.errors import DuplicateKeyError
 
-from apps.billing.invoice_models import CreditNote
-from apps.billing.invoice_services import record_credit_note
 from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import AcquisitionType, Bundle
 
 from . import usage_lock
 from .models import Usage
 from .refunds import (
+    _wallet_group,
     add_to_pack,
     close_credit_entry,
     find_active_pack,
@@ -69,7 +72,6 @@ from .schemas import UsageConsumption
 REPAIR = "repair"
 OK = "ok"
 CLEAR_DEBT = "clear_debt"
-CREDIT_NOTE = "credit_note"
 WALLET = "wallet"
 ACTIVE_PACK = "active_pack"
 
@@ -98,19 +100,24 @@ def _leftover_in(usage: Usage, entry_id: str) -> list[Bundle]:
     return []
 
 
-async def _done(kind: str, reversal: Usage, entry_id: str) -> bool:
-    """Whether this item's last write already exists (the repair key is unique)."""
-    key = repair_key(reversal, entry_id)
-    tenant = reversal.tenant_id
-    if kind == CREDIT_NOTE:
-        found = await CreditNote.find_one({
-            "tenant_id": tenant,
-            "idempotency_key": f"credit-note:{key}",
-        })
-    elif kind == WALLET:
-        found = await Enrollment.get_by_idempotency_key(tenant, f"refund-paid:{key}")
-    else:
-        found = await Usage.find_one({"tenant_id": tenant, "idempotency_key": key})
+def wallet_key(reversal: Usage, entry_id: str) -> str:
+    """The wallet key of the live cancel for this charge and entry (shared)."""
+    charge = (reversal.idempotency_key or "")[len("cancel:") :]
+    return f"refund-paid:cancel:{charge}:{entry_id}"
+
+
+async def _done(
+    kind: str, reversal: Usage, entry_id: str, wallet_coins: Decimal = Decimal(0)
+) -> bool:
+    """Whether this item's last write already exists."""
+    if kind == WALLET:
+        packs = await _wallet_group(reversal.tenant_id, wallet_key(reversal, entry_id))
+        have = sum((p.bundles[0].quota for p in packs), Decimal(0))
+        return have >= wallet_coins
+    found = await Usage.find_one({
+        "tenant_id": reversal.tenant_id,
+        "idempotency_key": repair_key(reversal, entry_id),
+    })
     return found is not None
 
 
@@ -130,8 +137,8 @@ async def _assess_expired(
         return None
     target = await find_active_pack(
         tenant_id=reversal.tenant_id,
-        user_id=reversal.user_id,
-        workspace_id=reversal.workspace_id,
+        owner_user_id=entry.user_id,
+        owner_workspace_id=entry.workspace_id,
         asset=reversal.asset,
         variant=reversal.variant,
         exclude={entry.uid},
@@ -166,10 +173,6 @@ def _decide_kind(
         # Rule 2: already paid, the coins go to the wallet.
         kind = WALLET
         row["wallet_coins"] = str(missing)
-    elif credit and entry.invoice_id:
-        # Rule 1: on an issued invoice, a credit note lowers the next one.
-        kind = CREDIT_NOTE
-        row["invoice_id"] = entry.invoice_id
     else:
         corrected, unreturned = give_back(after, entry, asset, missing)
         row |= {
@@ -232,8 +235,20 @@ async def assess(reversal: Usage, consumption: UsageConsumption) -> dict:
     if missing == 0:
         return {**row, "action": OK}
 
+    if (
+        entry.acquisition_type == AcquisitionType.borrowed
+        and entry.invoice_id
+        and not entry.paid_at
+    ):
+        # On an issued invoice: not repaired, listed for a manual credit.
+        return {
+            **row,
+            "action": "owner_decision",
+            "why": "invoiced",
+            "invoice_id": entry.invoice_id,
+        }
     kind = _decide_kind(row, entry, reversal.asset, after, missing)
-    if await _done(kind, reversal, entry_id):
+    if await _done(kind, reversal, entry_id, Decimal(row.get("wallet_coins", "0"))):
         return {**row, "action": OK, "why": "already_repaired"}
     if kind == CLEAR_DEBT and order[0] != reversal.uid:
         return {
@@ -272,19 +287,6 @@ async def _apply(reversal: Usage, entry_id: str, run_id: str) -> dict:
         meta = {"charge": fresh.uid, "entry": entry_id, "repair": run_id}
         kind = row["kind"]
 
-        if kind == CREDIT_NOTE:
-            note = await record_credit_note(
-                tenant_id=fresh.tenant_id,
-                invoice_id=entry.invoice_id,
-                amount=Decimal(row["missing"]),
-                key=key,
-                user_id=fresh.user_id,
-                workspace_id=fresh.workspace_id,
-                meta_data=meta,
-            )
-            await close_credit_entry(entry)
-            return {**row, "applied": True, "credit_note": note.uid, "verified": True}
-
         # The wallet pack comes before the usage that marks the item repaired:
         # a crash in between is repaired on rerun (the wallet key is unique).
         wallet_coins = Decimal(row.get("wallet_coins", "0"))
@@ -296,10 +298,10 @@ async def _apply(reversal: Usage, entry_id: str, run_id: str) -> dict:
                 asset=fresh.asset,
                 amount=wallet_coins,
                 variant=entry.variant,
-                key=f"refund-paid:{key}",
+                key=wallet_key(fresh, entry_id),
                 meta_data=meta,
             )
-            row["wallet_entry"] = wallet.uid
+            row["wallet_entry"] = wallet[0].uid
         if kind == WALLET:
             await close_credit_entry(entry)
             return {**row, "applied": True, "verified": True}

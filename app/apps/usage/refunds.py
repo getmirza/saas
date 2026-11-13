@@ -11,26 +11,28 @@ Rules (Trello card 58, saas PR #11):
   the user already paid (``settled_debt``) is not on the entry to give back
   (debt cannot go below 0); it is money paid, returned as "paid" for the
   owner to refund or credit.
-- A credit entry already on an invoice keeps its debt and its invoice (owner
-  decision, Trello card 58): the refund becomes a credit note that lowers the
-  user's NEXT invoice, once (``apps.billing.invoice_services``).
+- A credit entry already on an invoice keeps its debt and its invoice: the
+  refund is only recorded with the invoice id and flagged for a manual credit
+  (``manual_credit_needed`` on the reversal, and a structured warning with the
+  trace id). Credit notes are a later PR.
 - The part of a credit charge the user already paid goes to the user's wallet
   as available coins (a gifted pack, no money moves).
-- A refund on an expired pack goes to the user's active pack for the asset
-  (the one expiring soonest); with none, to the original pack, with a warning.
+- A refund on an expired pack goes to an active pack of the same billing owner
+  (the entry's team, or the user's personal packs) expiring soonest; with none,
+  to the original pack, with a warning.
 - A refunded credit entry is closed, so its coins can never be drawn again.
 What is not restored on the entry is returned with its reason, for the reversal
 to record and for the caller to hand to the credit note or the wallet.
 """
 
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
 
 from pymongo.errors import DuplicateKeyError
 
-from apps.billing.invoice_services import record_credit_note
 from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import AcquisitionType, Bundle
 from apps.enrollment.variant_matching import enrollment_matches_consumption
@@ -144,37 +146,44 @@ def add_to_pack(
 async def find_active_pack(
     *,
     tenant_id: str,
-    user_id: str,
-    workspace_id: str | None,
+    owner_user_id: str,
+    owner_workspace_id: str | None,
     asset: str,
     variant: str | None,
     exclude: set[str] = frozenset(),
 ) -> Enrollment | None:
     """
-    The user's pack to credit instead of an expired one: the active pack for
-    the asset that expires soonest (a pack that never expires comes last).
+    The pack to credit instead of an expired one, inside one billing owner.
+
+    The owner is the one of the expired (source) entry: its team, or, for a
+    personal entry, the user's personal packs (a team pack the user bought
+    belongs to that team, not to the user). Among active packs the one
+    expiring soonest wins; a pack that never expires comes last; equal expiry
+    is broken by the pack id, so the choice is always the same.
     """
-    scopes: list[dict[str, str]] = [{"user_id": user_id}]
-    if workspace_id:
-        scopes.append({"workspace_id": workspace_id})
-    found: dict[str, Enrollment] = {}
-    for scope in scopes:
-        query = Enrollment.get_active_enrollments_base_query(
-            tenant_id=tenant_id, asset=asset, **scope
-        )
-        query["acquisition_type"] = {"$in": list(AcquisitionType.normal_types())}
-        for pack in await Enrollment.find(query).to_list():
-            found[pack.uid] = pack
+    if owner_workspace_id:
+        scope = {"workspace_id": owner_workspace_id}
+    else:
+        scope = {"user_id": owner_user_id}
+    query = Enrollment.get_active_enrollments_base_query(
+        tenant_id=tenant_id, asset=asset, **scope
+    )
+    query["acquisition_type"] = {"$in": list(AcquisitionType.normal_types())}
     candidates = [
         pack
-        for pack in found.values()
+        for pack in await Enrollment.find(query).to_list()
         if pack.uid not in exclude
+        and (
+            pack.workspace_id == owner_workspace_id
+            if owner_workspace_id
+            else not pack.workspace_id
+        )
         and not (pack.meta_data and pack.meta_data.get("settlement_only"))
         and enrollment_matches_consumption(pack.variant, variant)
     ]
     return min(
         candidates,
-        key=lambda p: (p.expire_at is None, p.expire_at or datetime.max, p.created_at),
+        key=lambda p: (p.expire_at is None, p.expire_at or datetime.max, p.uid),
         default=None,
     )
 
@@ -202,6 +211,23 @@ def warn_no_active_pack(*, usage_id: str, entry_id: str, amount: Decimal) -> Non
     )
 
 
+class RefundConflictError(RuntimeError):
+    """A refund side record from an earlier attempt contradicts the plan."""
+
+
+async def _wallet_group(tenant_id: str, key: str) -> list[Enrollment]:
+    """The wallet packs of one refund: the base pack and its top-ups."""
+    return (
+        await Enrollment
+        .find({
+            "tenant_id": tenant_id,
+            "idempotency_key": {"$regex": f"^{re.escape(key)}(:to:.*)?$"},
+        })
+        .sort([("created_at", 1)])
+        .to_list()
+    )
+
+
 async def grant_wallet_coins(
     *,
     tenant_id: str,
@@ -212,13 +238,26 @@ async def grant_wallet_coins(
     variant: str | None,
     key: str,
     meta_data: dict | None = None,
-) -> Enrollment:
+) -> list[Enrollment]:
     """
-    Give coins back as available coins: a new gifted pack, once per ``key``.
+    Make the wallet of one refund hold exactly ``amount`` coins, once per ``key``.
 
-    No money moves and no payment side effect runs (the pack is saved, not
-    created through the enrollment route), so the coins are plain balance.
+    The wallet is a gifted pack: no money moves and no payment side effect runs
+    (it is saved, not created through the enrollment route), so the coins are
+    plain available coins. A retry after a crash may find the pack of an
+    earlier attempt with a smaller amount (the user paid more in between): the
+    difference goes into a top-up pack with the deterministic key
+    ``<key>:to:<amount>``. A group already holding MORE than ``amount`` is a
+    contradiction and raises :class:`RefundConflictError` (no silent success).
     """
+    packs = await _wallet_group(tenant_id, key)
+    have = sum((p.bundles[0].quota for p in packs), Decimal(0))
+    if have > amount:
+        raise RefundConflictError(
+            f"wallet for {key} holds {have}, the refund plan is {amount}"
+        )
+    if packs and have == amount:
+        return packs
     pack = Enrollment(
         tenant_id=tenant_id,
         user_id=user_id,
@@ -227,18 +266,38 @@ async def grant_wallet_coins(
         acquisition_type=AcquisitionType.gifted,
         price=Decimal(0),
         start_at=datetime.now() - timedelta(seconds=1),
-        bundles=[Bundle(asset=asset, quota=amount)],
+        bundles=[Bundle(asset=asset, quota=amount - have)],
         variant=variant,
-        idempotency_key=key,
+        idempotency_key=key if not packs else f"{key}:to:{amount}",
         meta_data={**(meta_data or {}), "wallet_refund": True},
     )
     try:
-        return await pack.save()
+        await pack.save()
     except DuplicateKeyError:
-        existing = await Enrollment.get_by_idempotency_key(tenant_id, key)
-        if existing is None:
-            raise
-        return existing
+        # The same plan ran at the same time: take what it made.
+        again = await _wallet_group(tenant_id, key)
+        if sum((p.bundles[0].quota for p in again), Decimal(0)) != amount:
+            raise RefundConflictError(
+                f"wallet for {key} changed while planning"
+            ) from None
+        return again
+    return [*packs, pack]
+
+
+def warn_manual_credit(
+    *, usage_id: str, entry_id: str, invoice_id: str, amount: Decimal
+) -> None:
+    """Structured warning: an invoiced charge was refunded and needs a manual credit."""
+    trace_id = tracing.get_trace_id() or tracing.new_trace_id()
+    refund_logger().warning(
+        "usage.cancel_manual_credit_needed trace_id=%s usage=%s entry=%s "
+        "invoice=%s amount=%s",
+        trace_id,
+        usage_id,
+        entry_id,
+        invoice_id,
+        amount,
+    )
 
 
 @dataclass
@@ -249,6 +308,7 @@ class ReversalPlan:
     not_given_back: dict[str, dict[str, str]] = field(default_factory=dict)
     redirected: dict[str, dict[str, str]] = field(default_factory=dict)
     no_active_pack: list[str] = field(default_factory=list)
+    manual_credit: bool = False
 
     def meta_data(self, original: dict | None) -> dict | None:
         extra: dict = {}
@@ -259,6 +319,8 @@ class ReversalPlan:
         if self.no_active_pack:
             # Read by the one-time repair: not to be moved later.
             extra["refund_no_active_pack"] = self.no_active_pack
+        if self.manual_credit:
+            extra["manual_credit_needed"] = True
         return {**(original or {}), **extra} if extra else original
 
     async def leftover_of(self, entry: Enrollment) -> list[Bundle]:
@@ -275,16 +337,25 @@ class ReversalPlan:
 
 
 async def _redirect_expired(
-    plan: ReversalPlan, item: Usage, entry: Enrollment, amount: Decimal
+    plan: ReversalPlan,
+    item: Usage,
+    entry: Enrollment,
+    amount: Decimal,
+    *,
+    allow: bool,
 ) -> bool:
-    """Rule 3: put the coins on the user's active pack. False if there is none."""
-    target = await find_active_pack(
-        tenant_id=item.tenant_id,
-        user_id=item.user_id,
-        workspace_id=item.workspace_id,
-        asset=item.asset,
-        variant=item.variant,
-        exclude={entry.uid},
+    """Rule 3: put the coins on an active pack of the same owner; False if none."""
+    target = (
+        await find_active_pack(
+            tenant_id=item.tenant_id,
+            owner_user_id=entry.user_id,
+            owner_workspace_id=entry.workspace_id,
+            asset=item.asset,
+            variant=item.variant,
+            exclude={entry.uid},
+        )
+        if allow
+        else None
     )
     if target is None:
         plan.no_active_pack.append(entry.uid)
@@ -299,30 +370,68 @@ async def _redirect_expired(
 async def _hand_over(
     item: Usage, entry: Enrollment, kept: dict[str, str], key: str
 ) -> dict[str, str]:
-    """Rules 1 and 2: where the coins that stay off the entry go."""
-    amount = Decimal(kept["amount"])
-    if kept["reason"] == INVOICED:
-        note = await record_credit_note(
-            tenant_id=item.tenant_id,
-            invoice_id=kept["invoice_id"],
-            amount=amount,
-            key=key,
-            user_id=item.user_id,
-            workspace_id=item.workspace_id,
-            meta_data={"charge": item.uid, "entry": entry.uid},
-        )
-        return kept | {"given_as": "credit_note", "credit_note_id": note.uid}
+    """Rule 2: the paid coins go to the wallet. (Invoiced ones are flagged.)"""
     wallet = await grant_wallet_coins(
         tenant_id=item.tenant_id,
         user_id=item.user_id,
         workspace_id=item.workspace_id,
         asset=item.asset,
-        amount=amount,
+        amount=Decimal(kept["amount"]),
         variant=entry.variant,
         key=f"refund-paid:{key}",
         meta_data={"charge": item.uid, "entry": entry.uid},
     )
-    return kept | {"given_as": "wallet", "wallet_entry_id": wallet.uid}
+    return kept | {"given_as": "wallet", "wallet_entry_id": wallet[0].uid}
+
+
+async def _build(
+    item: Usage, entries: dict[str, Enrollment], cancel_key: str, *, allow: bool
+) -> ReversalPlan:
+    plan = ReversalPlan()
+    now = datetime.now()
+    for consumption in item.consumptions:
+        entry = entries.get(consumption.enrollment_id)
+        if not entry:
+            continue
+        if is_expired(entry, now) and await _redirect_expired(
+            plan, item, entry, consumption.amount, allow=allow
+        ):
+            continue
+        leftover, kept = refund_entry(
+            await plan.leftover_of(entry), entry, item.asset, consumption.amount
+        )
+        if kept and kept["reason"] == INVOICED:
+            # Not credited here: recorded with the invoice, flagged, warned.
+            kept["manual_credit_needed"] = "true"
+            plan.manual_credit = True
+            warn_manual_credit(
+                usage_id=item.uid,
+                entry_id=entry.uid,
+                invoice_id=kept["invoice_id"],
+                amount=Decimal(kept["amount"]),
+            )
+        elif kept:
+            kept = await _hand_over(item, entry, kept, f"{cancel_key}:{entry.uid}")
+        if kept:
+            plan.not_given_back[entry.uid] = kept
+        await close_credit_entry(entry)
+        plan.put(entry.uid, -consumption.amount, leftover)
+    return plan
+
+
+async def _targets_still_active(plan: ReversalPlan, tenant_id: str) -> bool:
+    """Whether every pack that gets redirected coins is still active right now."""
+    now = datetime.now()
+    for moved in plan.redirected.values():
+        target = await Enrollment.find_one({"tenant_id": tenant_id, "uid": moved["to"]})
+        if (
+            target is None
+            or target.is_deleted
+            or target.status != "active"
+            or (target.expire_at is not None and target.expire_at <= now)
+        ):
+            return False
+    return True
 
 
 async def plan_reversal(
@@ -336,8 +445,11 @@ async def plan_reversal(
     a crash reuses it. Closing a credit entry happens here too, before the
     reversal is saved: a crash in between leaves a closed entry (harmless),
     never refunded coins that can be spent.
+
+    The chosen packs are checked once more right before the plan is returned
+    (the caller saves the reversal next). A pack that expired meanwhile is
+    replaced; after three tries the original pack is credited instead.
     """
-    plan = ReversalPlan()
     entries = {
         e.uid: e
         for e in await Enrollment.find({
@@ -345,22 +457,8 @@ async def plan_reversal(
             "is_deleted": False,
         }).to_list()
     }
-    now = datetime.now()
-    for consumption in item.consumptions:
-        entry = entries.get(consumption.enrollment_id)
-        if not entry:
-            continue
-        if is_expired(entry, now) and await _redirect_expired(
-            plan, item, entry, consumption.amount
-        ):
-            continue
-        leftover, kept = refund_entry(
-            await plan.leftover_of(entry), entry, item.asset, consumption.amount
-        )
-        if kept:
-            plan.not_given_back[entry.uid] = await _hand_over(
-                item, entry, kept, f"{cancel_key}:{entry.uid}"
-            )
-        await close_credit_entry(entry)
-        plan.put(entry.uid, -consumption.amount, leftover)
-    return plan
+    for _ in range(3):
+        plan = await _build(item, entries, cancel_key, allow=True)
+        if await _targets_still_active(plan, tenant_id):
+            return plan
+    return await _build(item, entries, cancel_key, allow=False)

@@ -7,7 +7,6 @@ from decimal import Decimal
 import httpx
 import pytest
 
-from apps.billing.invoice_models import CreditNote
 from apps.billing.invoice_services import issue_monthly_invoices
 from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import Bundle
@@ -221,7 +220,7 @@ def _only(rows: list[dict], usage: Usage) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_rule_1_an_invoiced_old_refund_becomes_one_credit_note(
+async def test_rule_1_an_invoiced_old_refund_is_listed_and_left_alone(
     tenant: str,
 ) -> None:
     from apps.billing.invoice_models import Invoice
@@ -232,24 +231,94 @@ async def test_rule_1_an_invoiced_old_refund_becomes_one_credit_note(
     invoice = await Invoice.find_one({"uid": entry.invoice_id})
     await _old_reversal(usage)
     debt = await _snapshot(tenant)
+    usages = await Usage.find({"user_id": USER}).count()
+
+    rows, _ = await _run(tenant, apply=True)
+
+    row = _only(rows, usage)
+    assert (row["action"], row["why"], row["invoice_id"]) == (
+        "owner_decision",
+        "invoiced",
+        invoice.uid,
+    )
+    assert await _snapshot(tenant) == debt
+    assert await Usage.find({"user_id": USER}).count() == usages
+    assert (await Invoice.find_one({"uid": invoice.uid})).coin_amount == Decimal("2.4")
+    await invoice.delete()
+
+
+@pytest.mark.asyncio
+async def test_a_successful_live_paid_cancel_is_not_refunded_again(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    usage = await _charge(tenant, "4", 95320)
+    await _settle(tenant, "4")
+    await _cancel(authenticated_client, usage)  # wallet pack of 4 by the live cancel
 
     dry, _ = await _run(tenant)
     rows, _ = await _run(tenant, apply=True)
-    again, _ = await _run(tenant, apply=True)
 
-    assert (_only(dry, usage)["action"], _only(dry, usage)["kind"]) == (
-        "repair",
-        "credit_note",
+    assert _only(dry, usage)["action"] == "ok"
+    assert _only(rows, usage)["action"] == "ok"
+    wallets = await Enrollment.find({
+        "tenant_id": tenant,
+        "user_id": USER,
+        "meta_data.wallet_refund": True,
+    }).to_list()
+    assert [w.bundles[0].quota for w in wallets] == [Decimal(4)]
+
+
+@pytest.mark.asyncio
+async def test_a_successful_live_partly_paid_cancel_is_not_refunded_again(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    usage = await _charge(tenant, "4.5", 95321)
+    await _settle(tenant, "1")
+    await _cancel(authenticated_client, usage)
+
+    rows, _ = await _run(tenant, apply=True)
+
+    assert _only(rows, usage)["action"] == "ok"
+    wallets = await Enrollment.find({
+        "tenant_id": tenant,
+        "user_id": USER,
+        "meta_data.wallet_refund": True,
+    }).to_list()
+    assert [w.bundles[0].quota for w in wallets] == [Decimal(1)]
+    assert await _snapshot(tenant) == (Decimal(1), Decimal(0), Decimal(101))
+
+
+@pytest.mark.asyncio
+async def test_an_old_wallet_refund_for_the_same_charge_is_reconciled_not_doubled(
+    tenant: str,
+) -> None:
+    """A wallet pack of the live key with a smaller amount is topped up once."""
+    from apps.usage import refunds
+
+    usage = await _charge(tenant, "4.5", 95322)
+    entry = usage.consumptions[0].enrollment_id
+    await _settle(tenant, "1")
+    await _old_reversal(usage)
+    await refunds.grant_wallet_coins(
+        tenant_id=tenant,
+        user_id=USER,
+        workspace_id=None,
+        asset="coin",
+        amount=Decimal(1),
+        variant=None,
+        key=f"refund-paid:cancel:{usage.uid}:{entry}",
     )
-    assert await CreditNote.find({"tenant_id": tenant, "user_id": USER}).count() == 1
-    note = await CreditNote.find_one({"tenant_id": tenant, "user_id": USER})
-    assert (note.invoice_id, note.coin_amount) == (invoice.uid, Decimal("2.4"))
-    assert _only(rows, usage)["applied"] is True
-    assert _only(again, usage).get("why") == "already_repaired"
-    assert await _snapshot(tenant) == debt  # debt and invoice are not changed
-    same = await Invoice.find_one({"uid": invoice.uid})
-    assert same.coin_amount == Decimal("2.4")
-    await invoice.delete()
+    await _settle(tenant, "3.5")
+
+    await _run(tenant, apply=True)
+    await _run(tenant, apply=True)
+
+    wallets = await Enrollment.find({
+        "tenant_id": tenant,
+        "user_id": USER,
+        "meta_data.wallet_refund": True,
+    }).to_list()
+    assert sum(w.bundles[0].quota for w in wallets) == Decimal("4.5")
 
 
 @pytest.mark.asyncio

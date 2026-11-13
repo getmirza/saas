@@ -18,13 +18,13 @@ from decimal import Decimal
 import httpx
 import pytest
 
-from apps.billing import invoice_services
-from apps.billing.invoice_models import CreditNote, Invoice
+from apps.billing.invoice_models import Invoice
 from apps.billing.invoice_services import issue_monthly_invoices
 from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import AcquisitionType
 from apps.usage import refunds
 from apps.usage.models import Usage
+from tests.conftest import uid
 from tests.test_cancel_restores_balance import (
     USER,
     _cancel,
@@ -38,14 +38,11 @@ from tests.test_cancel_restores_balance import tenant as tenant_fixture
 
 tenant = tenant_fixture
 
-MONTH_2 = timedelta(days=35)
-MONTH_3 = timedelta(days=70)
-
 
 @pytest.fixture
 async def billing_rows(tenant: str) -> AsyncGenerator[None]:
     async def wipe() -> None:
-        for model in (Invoice, CreditNote):
+        for model in (Invoice,):
             query = {"tenant_id": tenant, "user_id": USER}
             for row in await model.find(query).to_list():
                 await row.delete()
@@ -55,184 +52,43 @@ async def billing_rows(tenant: str) -> AsyncGenerator[None]:
     await wipe()
 
 
-async def _notes(tenant_id: str) -> list[CreditNote]:
-    return (
-        await CreditNote
-        .find({"tenant_id": tenant_id, "user_id": USER})
-        .sort([("created_at", 1)])
-        .to_list()
-    )
-
-
-async def _invoice_for(tenant_id: str, reference: datetime) -> Invoice | None:
-    period, _ = invoice_services.jalali_period(reference)
-    return await Invoice.find_one({
-        "tenant_id": tenant_id,
-        "user_id": USER,
-        "period_jalali": period,
-    })
-
-
-async def _issue(tenant_id: str, later: timedelta = timedelta(0)) -> datetime:
-    reference = invoice_services.as_tehran() + later
-    await issue_monthly_invoices(tenant_id=tenant_id, force=True, reference=reference)
-    return reference
-
-
-async def _invoiced_and_refunded(
-    client: httpx.AsyncClient, tenant_id: str, amount: str, key: int
-) -> tuple[Usage, Invoice]:
-    usage = await _charge(tenant_id, amount, key)
-    await _issue(tenant_id)
-    _, invoice = await _invoice_of(usage)
-    await _cancel(client, usage)
-    return usage, invoice
-
-
 # ---------------------------------------------------------------- rule 1
+# Credit notes are not in this PR (they need a durable refund plan and lock
+# fencing first). An invoiced charge is recorded and flagged for manual credit.
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("billing_rows")
-async def test_refund_of_an_invoiced_charge_makes_a_credit_note_only(
-    authenticated_client: httpx.AsyncClient, tenant: str
+async def test_refund_of_an_invoiced_charge_is_recorded_and_flagged(
+    authenticated_client: httpx.AsyncClient,
+    tenant: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    usage, invoice = await _invoiced_and_refunded(
-        authenticated_client, tenant, "4.5", 96001
-    )
+    usage = await _charge(tenant, "4.5", 96001)
+    await issue_monthly_invoices(tenant_id=tenant, force=True)
+    entry, invoice = await _invoice_of(usage)
 
-    (note,) = await _notes(tenant)
-    assert (note.invoice_id, note.user_id) == (invoice.uid, USER)
-    assert (note.coin_amount, note.remaining) == (Decimal("4.5"), Decimal("4.5"))
-    assert note.status == "open"
+    with caplog.at_level(logging.WARNING, logger=refunds.__name__):
+        response = await _cancel_raw(authenticated_client, usage)
+    reversal = response.json()
+
+    kept = reversal["meta_data"]["refund_not_given_back"][entry.uid]
+    assert (kept["amount"], kept["reason"], kept["invoice_id"]) == (
+        "4.5",
+        "invoiced",
+        invoice.uid,
+    )
+    assert reversal["meta_data"]["manual_credit_needed"] is True
     _, same = await _invoice_of(usage)
     assert (same.coin_amount, same.status) == (Decimal("4.5"), "pending")
     assert (await _snapshot(tenant))[1] == Decimal("4.5")  # debt unchanged
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("billing_rows")
-async def test_repeated_cancel_makes_one_credit_note(
-    authenticated_client: httpx.AsyncClient, tenant: str
-) -> None:
-    usage, _ = await _invoiced_and_refunded(authenticated_client, tenant, "4.5", 96002)
-
+    messages = [r.getMessage() for r in caplog.records]
+    [warning] = [m for m in messages if "usage.cancel_manual_credit_needed" in m]
+    assert response.headers["X-Trace-ID"] in warning
+    assert invoice.uid in warning
+    # No credit-note collection, no invoice change on a repeat cancel.
     await _cancel(authenticated_client, usage)
-    await _cancel(authenticated_client, usage)
-
-    assert len(await _notes(tenant)) == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("billing_rows")
-async def test_next_invoice_is_reduced_once(
-    authenticated_client: httpx.AsyncClient, tenant: str
-) -> None:
-    await _invoiced_and_refunded(authenticated_client, tenant, "4.5", 96003)
-    await _charge(tenant, "10", 96004)
-
-    later = await _issue(tenant, MONTH_2)
-
-    second = await _invoice_for(tenant, later)
-    assert (second.coin_amount, second.status) == (Decimal("5.5"), "pending")
-    assert second.irr_amount == Decimal("5500")
-    (note,) = await _notes(tenant)
-    assert (note.remaining, note.status) == (Decimal(0), "applied")
-    # Debt still equals what the two invoices ask for: the credited coins are
-    # settled, so nobody stays overdue on coins the invoice no longer asks for.
-    assert (await _snapshot(tenant))[1] == Decimal("4.5") + Decimal("5.5")
-
-    await _issue(tenant, MONTH_2)  # the same run again
-    await _charge(tenant, "2", 96005)
-    third = await _issue(tenant, MONTH_3)
-    assert (await _invoice_for(tenant, third)).coin_amount == Decimal(2)
-    assert (await _notes(tenant))[0].remaining == Decimal(0)
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("billing_rows")
-async def test_a_credit_note_never_makes_an_invoice_negative(
-    authenticated_client: httpx.AsyncClient, tenant: str
-) -> None:
-    await _invoiced_and_refunded(authenticated_client, tenant, "4.5", 96006)
-    await _charge(tenant, "3", 96007)
-
-    later = await _issue(tenant, MONTH_2)
-
-    second = await _invoice_for(tenant, later)
-    assert second.coin_amount == Decimal(0)
-    assert second.status == "paid"  # nothing to pay
-    (note,) = await _notes(tenant)
-    assert (note.remaining, note.status) == (Decimal("1.5"), "open")
-    assert (await _snapshot(tenant))[1] == Decimal("4.5")  # only the first invoice
-
-    await _charge(tenant, "2", 96008)
-    third = await _issue(tenant, MONTH_3)
-
-    assert (await _invoice_for(tenant, third)).coin_amount == Decimal("0.5")
-    assert (await _notes(tenant))[0].remaining == Decimal(0)
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("billing_rows")
-async def test_two_notes_are_used_oldest_first(
-    authenticated_client: httpx.AsyncClient, tenant: str
-) -> None:
-    small = await _charge(tenant, "1", 96009)
-    big = await _charge(tenant, "2", 96010)
-    await _issue(tenant)
-    await _cancel(authenticated_client, small)
-    await _cancel(authenticated_client, big)
-    assert [n.coin_amount for n in await _notes(tenant)] == [Decimal(1), Decimal(2)]
-    await _charge(tenant, "2", 96011)
-
-    later = await _issue(tenant, MONTH_2)
-
-    assert (await _invoice_for(tenant, later)).coin_amount == Decimal(0)
-    assert [(n.remaining, n.status) for n in await _notes(tenant)] == [
-        (Decimal(0), "applied"),
-        (Decimal(1), "open"),
-    ]
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("billing_rows")
-async def test_a_refund_during_an_invoice_run_is_applied_by_the_next_run_only(
-    authenticated_client: httpx.AsyncClient,
-    tenant: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    usage = await _charge(tenant, "4.5", 96012)
-    await _issue(tenant)
-    await _charge(tenant, "10", 96013)
-    reading, resume = asyncio.Event(), asyncio.Event()
-    original = invoice_services.debt_by_enrollment
-
-    async def paused(**kwargs: object) -> list:
-        debts = await original(**kwargs)
-        reading.set()
-        await resume.wait()
-        return debts
-
-    monkeypatch.setattr(invoice_services, "debt_by_enrollment", paused)
-    issuing = asyncio.create_task(_issue(tenant, MONTH_2))
-    await asyncio.wait_for(reading.wait(), 2)
-    cancel = asyncio.create_task(_cancel(authenticated_client, usage))
-    await asyncio.sleep(0.3)
-    assert not cancel.done()  # the refund waits for the invoice run
-
-    resume.set()
-    later = await issuing
-    await cancel
-
-    assert (await _invoice_for(tenant, later)).coin_amount == Decimal(10)
-    (note,) = await _notes(tenant)
-    assert (note.remaining, note.status) == (Decimal("4.5"), "open")
-    monkeypatch.setattr(invoice_services, "debt_by_enrollment", original)
-    await _charge(tenant, "1", 96014)
-    third = await _issue(tenant, MONTH_3)
-    assert (await _invoice_for(tenant, third)).coin_amount == Decimal(0)
-    assert (await _notes(tenant))[0].remaining == Decimal("3.5")
+    assert (await _snapshot(tenant))[1] == Decimal("4.5")
 
 
 # ---------------------------------------------------------------- rule 2
@@ -378,13 +234,13 @@ async def test_an_unexpired_pack_is_still_credited_directly(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("billing_rows")
-async def test_two_cancels_at_once_make_one_credit_note_and_one_wallet_pack(
+async def test_two_cancels_at_once_make_one_wallet_pack(
     authenticated_client: httpx.AsyncClient, tenant: str
 ) -> None:
     paid = await _charge(tenant, "2", 96302)
-    await _settle(tenant, "2")  # the oldest debt is paid first
+    await _settle(tenant, "2")
     invoiced = await _charge(tenant, "4.5", 96301)
-    await _issue(tenant)
+    await issue_monthly_invoices(tenant_id=tenant, force=True)
 
     await asyncio.gather(
         *(
@@ -393,5 +249,229 @@ async def test_two_cancels_at_once_make_one_credit_note_and_one_wallet_pack(
         )
     )
 
-    assert len(await _notes(tenant)) == 1
     assert len(await _wallet_packs(tenant)) == 1
+    assert (await _snapshot(tenant))[1] == Decimal("4.5")
+
+
+@pytest.mark.asyncio
+async def test_a_retry_after_a_crash_tops_up_the_wallet_to_the_full_paid_amount(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    """
+    Charge 4.5, pay 1, the refund made a 1-coin wallet pack and crashed before
+    the reversal was saved. Then the user pays the other 3.5 and the cancel is
+    retried: the wallet must end with all 4.5 paid coins.
+    """
+    usage = await _charge(tenant, "4.5", 96401)
+    entry = usage.consumptions[0].enrollment_id
+    await _settle(tenant, "1")
+    await refunds.grant_wallet_coins(
+        tenant_id=tenant,
+        user_id=USER,
+        workspace_id=None,
+        asset="coin",
+        amount=Decimal(1),
+        variant=None,
+        key=f"refund-paid:cancel:{usage.uid}:{entry}",
+    )
+    await _settle(tenant, "3.5")
+
+    await _cancel(authenticated_client, usage)
+    await _cancel(authenticated_client, usage)
+
+    packs = await _wallet_packs(tenant)
+    assert sum(p.bundles[0].quota for p in packs) == Decimal("4.5")
+    assert (await _snapshot(tenant))[:2] == (Decimal("4.5"), Decimal(0))
+
+
+@pytest.mark.asyncio
+async def test_a_wallet_pack_larger_than_the_plan_fails_loudly(tenant: str) -> None:
+    key = "refund-paid:cancel:x:y"
+    kwargs = {
+        "tenant_id": tenant,
+        "user_id": USER,
+        "workspace_id": None,
+        "asset": "coin",
+        "variant": None,
+        "key": key,
+    }
+    await refunds.grant_wallet_coins(amount=Decimal(5), **kwargs)
+
+    with pytest.raises(refunds.RefundConflictError):
+        await refunds.grant_wallet_coins(amount=Decimal(4), **kwargs)
+    again = await refunds.grant_wallet_coins(amount=Decimal(5), **kwargs)  # same plan
+    assert [p.bundles[0].quota for p in again] == [Decimal(5)]
+    assert len(await _wallet_packs(tenant)) == 1
+
+
+# ---------------------------------------------------------- billing owner
+
+
+@pytest.mark.asyncio
+async def test_a_personal_refund_never_goes_to_a_team_pack_of_the_user(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    old = await _pack(tenant, "2", expire_at=datetime.now() + timedelta(hours=1))
+    usage = await _charge(tenant, "2", 96501)
+    await _expire(old)
+    team = await _pack(
+        tenant,
+        "1",
+        workspace_id=uid(96590),
+        expire_at=datetime.now() + timedelta(days=1),
+    )
+    personal = await _pack(tenant, "1", expire_at=datetime.now() + timedelta(days=9))
+
+    await _cancel(authenticated_client, usage)
+
+    assert await _leftover(team) == Decimal(1)
+    assert await _leftover(personal) == Decimal(3)
+
+
+@pytest.mark.asyncio
+async def test_a_personal_refund_with_only_a_team_pack_falls_back_with_a_warning(
+    authenticated_client: httpx.AsyncClient,
+    tenant: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    old = await _pack(tenant, "2", expire_at=datetime.now() + timedelta(hours=1))
+    usage = await _charge(tenant, "2", 96502)
+    await _expire(old)
+    team = await _pack(tenant, "1", workspace_id=uid(96591))
+
+    with caplog.at_level(logging.WARNING, logger=refunds.__name__):
+        await _cancel(authenticated_client, usage)
+
+    assert await _leftover(team) == Decimal(1)
+    assert await _leftover(old) == Decimal(2)
+    assert any("no_active_pack" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_a_team_refund_stays_in_its_own_team(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    mine, other = uid(96592), uid(96593)
+    old = await _pack(
+        tenant,
+        "2",
+        workspace_id=mine,
+        expire_at=datetime.now() + timedelta(hours=1),
+    )
+    usage = await _charge(tenant, "2", 96503, workspace_id=mine)
+    await _expire(old)
+    personal_sooner = await _pack(
+        tenant, "1", expire_at=datetime.now() + timedelta(hours=5)
+    )
+    other_team_sooner = await _pack(
+        tenant,
+        "1",
+        workspace_id=other,
+        expire_at=datetime.now() + timedelta(hours=6),
+    )
+    my_team = await _pack(
+        tenant, "1", workspace_id=mine, expire_at=datetime.now() + timedelta(days=9)
+    )
+
+    await _cancel(authenticated_client, usage)
+
+    assert await _leftover(personal_sooner) == Decimal(1)
+    assert await _leftover(other_team_sooner) == Decimal(1)
+    assert await _leftover(my_team) == Decimal(3)
+
+
+# ------------------------------------------------- expiry at commit, ties
+
+
+@pytest.mark.asyncio
+async def test_equal_expiry_is_broken_by_pack_id(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    old = await _pack(tenant, "2", expire_at=datetime.now() + timedelta(hours=1))
+    usage = await _charge(tenant, "2", 96601)
+    await _expire(old)
+    same = datetime.now() + timedelta(days=3)
+    packs = [await _pack(tenant, "1", expire_at=same) for _ in range(3)]
+
+    await _cancel(authenticated_client, usage)
+
+    winner = min(packs, key=lambda p: p.uid)
+    assert [await _leftover(p) for p in packs] == [
+        Decimal(3) if p.uid == winner.uid else Decimal(1) for p in packs
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_target_that_expires_before_commit_is_replaced(
+    authenticated_client: httpx.AsyncClient,
+    tenant: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    old = await _pack(tenant, "2", expire_at=datetime.now() + timedelta(hours=1))
+    usage = await _charge(tenant, "2", 96602)
+    await _expire(old)
+    soon = await _pack(tenant, "1", expire_at=datetime.now() + timedelta(days=1))
+    later = await _pack(tenant, "1", expire_at=datetime.now() + timedelta(days=9))
+    original = refunds.find_active_pack
+    calls: list[str] = []
+
+    async def expiring(**kwargs: object) -> Enrollment | None:
+        found = await original(**kwargs)
+        if not calls:  # the first pick ends right after it was chosen
+            calls.append(found.uid)
+            await found.set({"expire_at": datetime.now() - timedelta(seconds=1)})
+        return found
+
+    monkeypatch.setattr(refunds, "find_active_pack", expiring)
+
+    await _cancel(authenticated_client, usage)
+
+    assert calls == [soon.uid]
+    assert await _leftover(soon) == Decimal(1)  # expired: not credited
+    assert await _leftover(later) == Decimal(3)
+
+
+@pytest.mark.asyncio
+async def test_when_every_target_expires_before_commit_the_original_is_credited(
+    authenticated_client: httpx.AsyncClient,
+    tenant: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    old = await _pack(tenant, "2", expire_at=datetime.now() + timedelta(hours=1))
+    usage = await _charge(tenant, "2", 96603)
+    await _expire(old)
+    only = await _pack(tenant, "1", expire_at=datetime.now() + timedelta(days=1))
+    original = refunds.find_active_pack
+
+    async def always_expiring(**kwargs: object) -> Enrollment | None:
+        found = await original(**kwargs)
+        if found is not None:
+            await found.set({"expire_at": datetime.now() - timedelta(seconds=1)})
+        return found
+
+    monkeypatch.setattr(refunds, "find_active_pack", always_expiring)
+
+    await _cancel(authenticated_client, usage)
+
+    assert await _leftover(only) == Decimal(1)
+    assert await _leftover(old) == Decimal(2)
+
+
+@pytest.mark.asyncio
+async def test_an_empty_workspace_id_counts_as_personal(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    """PR #12 treats workspace_id "" and None alike: both are personal."""
+    old = await _pack(
+        tenant, "2", workspace_id="", expire_at=datetime.now() + timedelta(hours=1)
+    )
+    usage = await _charge(tenant, "2", 96701)
+    await _expire(old)
+    team = await _pack(tenant, "1", workspace_id=uid(96594))
+    blank = await _pack(tenant, "1", workspace_id="")
+    none = await _pack(tenant, "1", expire_at=datetime.now() + timedelta(days=9))
+
+    await _cancel(authenticated_client, usage)
+
+    assert await _leftover(team) == Decimal(1)
+    assert await _leftover(blank) + await _leftover(none) == Decimal(4)
