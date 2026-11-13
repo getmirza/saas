@@ -250,3 +250,62 @@ async def test_personal_only_debt_is_billed_in_full_as_before(
     assert len(invoices) == 1
     assert invoices[0].coin_amount == sum((Decimal(a) for a in amounts), Decimal(0))
     assert invoices[0].irr_amount == invoices[0].coin_amount * 1000
+
+
+async def _open_personal_invoice_covering_both(
+    tenant: str, user: str, invoice_workspace: str | None
+) -> Invoice:
+    """An invoice issued before the scopes were split: 1 personal + 4 own-workspace."""
+    await _borrow(tenant, user, "1")
+    await _borrow(tenant, user, "4", workspace=user)
+    invoice = await Invoice(
+        tenant_id=tenant,
+        user_id=user,
+        workspace_id=invoice_workspace,
+        period_jalali="1405/01",
+        coin_amount=Decimal(5),
+        irr_amount=Decimal(5000),
+        due_date=datetime(2026, 4, 1),
+    ).save()
+    await Enrollment.find({"tenant_id": tenant, "user_id": user}).update_many({
+        "$set": {"invoice_id": invoice.uid}
+    })
+    return invoice
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invoice_workspace", [None, ""])
+async def test_debt_on_an_open_invoice_of_another_scope_is_not_billed_again(
+    tenant_id: str, invoice_workspace: str | None
+) -> None:
+    user = f"user-{uuid4()}"
+    old = await _open_personal_invoice_covering_both(tenant_id, user, invoice_workspace)
+
+    result = await issue_monthly_invoices(
+        reference=NEXT_MONTH, tenant_id=tenant_id, force=True
+    )
+
+    assert result["issued"] == 0
+    invoices = await _invoices(tenant_id)
+    assert [(i.uid, i.coin_amount) for i in invoices] == [(old.uid, Decimal(5))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invoice_workspace", [None, ""])
+async def test_debt_settled_by_a_paid_invoice_is_not_billed_again(
+    tenant_id: str, invoice_workspace: str | None
+) -> None:
+    user = f"user-{uuid4()}"
+    old = await _open_personal_invoice_covering_both(tenant_id, user, invoice_workspace)
+    await mark_invoice_paid(invoice_id=old.uid)
+    # A real payment also settles the debt it covered.
+    await Enrollment.find({"tenant_id": tenant_id, "user_id": user}).update_many({
+        "$set": {"paid_at": datetime.now()}
+    })
+
+    result = await issue_monthly_invoices(
+        reference=NEXT_MONTH, tenant_id=tenant_id, force=True
+    )
+
+    assert result["issued"] == 0
+    assert [i.uid for i in await _invoices(tenant_id)] == [old.uid]

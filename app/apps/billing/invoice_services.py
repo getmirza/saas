@@ -110,6 +110,20 @@ async def _open_invoices(scope: _DebtScope) -> list[Invoice]:
     )
 
 
+async def _open_invoice_ids_of(tenant_id: str, invoice_ids: list[str]) -> set[str]:
+    """The ids among ``invoice_ids`` of this tenant's invoices that are still open."""
+    if not invoice_ids:
+        return set()
+    invoices = await Invoice.find({
+        "tenant_id": tenant_id,
+        "uid": {"$in": list(set(invoice_ids))},
+        "asset": "coin",
+        "status": InvoiceStatus.pending,
+        "is_deleted": False,
+    }).to_list()
+    return {invoice.uid for invoice in invoices}
+
+
 async def _attach_untagged_debt(scope: _DebtScope, latest_open: Invoice) -> None:
     """
     Link debt that predates invoice tagging to the open invoice it is on.
@@ -173,14 +187,20 @@ async def issue_monthly_invoices(
         # invoice that is no longer open but is still unpaid is billed anew,
         # so it never stays overdue without an invoice to pay.
         open_ids = {invoice.uid for invoice in open_invoices}
+        scope_debts = await debt_by_enrollment(
+            tenant_id=scope.tenant_id,
+            user_id=None if scope.workspace_id else scope.user_id,
+            workspace_id=scope.workspace_id,
+            asset="coin",
+        )
+        # Debt can sit on an open invoice of another scope (issued before the
+        # scopes were split): never bill it again.
+        open_ids |= await _open_invoice_ids_of(
+            scope.tenant_id, [e.invoice_id for e, _ in scope_debts if e.invoice_id]
+        )
         unbilled = [
             (enrollment, debt)
-            for enrollment, debt in await debt_by_enrollment(
-                tenant_id=scope.tenant_id,
-                user_id=None if scope.workspace_id else scope.user_id,
-                workspace_id=scope.workspace_id,
-                asset="coin",
-            )
+            for enrollment, debt in scope_debts
             if debt > 0
             and enrollment.invoice_id not in open_ids
             # debt_by_enrollment reads a member's whole debt when no workspace
