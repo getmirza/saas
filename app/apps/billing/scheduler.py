@@ -7,6 +7,7 @@ import sys
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from .invoice_services import TEHRAN, issue_monthly_invoices
+from .run_lock import InvoiceRunBusy
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,11 @@ async def run_invoice_issuer() -> None:
         _running_invoice_runs.add(task)
     try:
         result = await issue_monthly_invoices(force=False)
+    except InvoiceRunBusy:
+        # Another run (e.g. an admin's "issue now") holds the lock and is
+        # issuing the same period; this run has nothing to add.
+        logger.warning("invoice.issue.busy another invoice run holds the lock; skipped")
+        return
     finally:
         _running_invoice_runs.discard(task)
     logger.info(

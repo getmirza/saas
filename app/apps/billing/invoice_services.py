@@ -15,6 +15,7 @@ from apps.enrollment.billing_snapshot import debt_by_enrollment
 from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import AcquisitionType, Bundle
 
+from . import run_lock
 from .invoice_models import Invoice
 from .invoice_schemas import COVERED_COINS_KEY, COVERED_IDS_KEY, InvoiceStatus
 
@@ -500,7 +501,7 @@ def _row_lists(covered: list[tuple[str, str]]) -> dict:
     }
 
 
-async def issue_monthly_invoices(  # ruff: ignore[complex-structure] -- one loop over scopes
+async def issue_monthly_invoices(
     *,
     reference: datetime | None = None,
     tenant_id: str | None = None,
@@ -512,8 +513,21 @@ async def issue_monthly_invoices(  # ruff: ignore[complex-structure] -- one loop
     if not force and jalali_day != 1:
         return result
 
+    # One run at a time, whoever started it (scheduler or "issue now").
+    async with run_lock.hold() as lock:
+        return await _issue_period(lock, issue_time, period, tenant_id, result)
+
+
+async def _issue_period(  # ruff: ignore[complex-structure] -- one loop over scopes
+    lock: run_lock.hold,
+    issue_time: datetime,
+    period: str,
+    tenant_id: str | None,
+    result: dict,
+) -> dict:
     configurations: dict[str, Configuration | None] = {}
     for scope in await _debt_scopes(tenant_id):
+        await lock.renew()  # still ours? else stop before billing anything
         open_invoices = await _open_invoices(scope)
         try:
             for open_invoice in reversed(open_invoices):  # oldest first
