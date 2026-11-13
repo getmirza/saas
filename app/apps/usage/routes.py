@@ -21,6 +21,10 @@ from .refunds import RefundConflictError, plan_reversal, refund_logger
 from .schemas import UsageCreateSchema, UsageSchema
 from .services import record_usage
 
+# Keys of corrections written by the one-time repair; clients cannot use them,
+# or a client usage could pose as an already-done repair.
+RESERVED_KEY_PREFIX = "refund-repair:"
+
 logger = logging.getLogger(__name__)
 
 
@@ -146,6 +150,13 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             AuthorizationException:
                 If the user is not authorized to create an enrollment.
         """
+        if (data.idempotency_key or "").startswith(RESERVED_KEY_PREFIX):
+            raise BaseHTTPException(
+                status_code=422,
+                error_code="reserved_idempotency_key",
+                message=f"Idempotency keys starting with {RESERVED_KEY_PREFIX} "
+                "are reserved",
+            )
         user = await self.get_user(request)
         # A person spends their own coins; charging anyone else needs a scope.
         require_own_or_scope(

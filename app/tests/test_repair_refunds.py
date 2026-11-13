@@ -63,6 +63,7 @@ async def _run(tenant_id: str, *, apply: bool = False) -> tuple[list[dict], dict
         tenant_id=tenant_id,
         apply=apply,
         invoices_paused=apply,
+        show_ids=True,
         emit=rows.append,
     )
     return [r for r in rows if "summary" not in r and "run" not in r], summary
@@ -79,7 +80,7 @@ async def test_dry_run_lists_the_missing_coins_and_changes_nothing(tenant: str) 
 
     [row] = [r for r in rows if r["charge"] == usage.uid]
     assert (row["action"], Decimal(row["missing"])) == ("repair", Decimal("0.022"))
-    assert row["user_prefix"] == USER[:8]
+    assert row["user"].startswith("u_") and USER[:8] not in str(row["user"])
     assert summary["mode"] == "dry_run"
     assert await Usage.find({"user_id": USER}).count() == usages_before
     assert await _snapshot(tenant) == debt_before
