@@ -7,6 +7,7 @@ from typing import Literal
 from apps.billing.credit_limit import resolve_credit_limit
 from apps.billing.settlement import enrollment_debt
 from apps.config.models import Configuration
+from apps.enrollment.billing_scope import scope_query
 from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import AcquisitionType, QuotasResponseSchema
 from apps.enrollment.variant_matching import (
@@ -45,11 +46,11 @@ async def prepaid_leftover(
     all via active enrollment window + bundle leftover.
     """
     now = datetime.now()
-    scope: dict[str, object] = {"tenant_id": tenant_id, "is_deleted": False}
-    if workspace_id:
-        scope["workspace_id"] = workspace_id
-    elif user_id:
-        scope["user_id"] = user_id
+    scope: dict[str, object] = {
+        "tenant_id": tenant_id,
+        "is_deleted": False,
+        **scope_query(user_id, workspace_id),
+    }
 
     expire_clause = {"$or": [{"expire_at": {"$gt": now}}, {"expire_at": None}]}
     query: dict[str, object] = {
@@ -110,11 +111,11 @@ async def debt_by_enrollment(
     variant: str | None = None,
 ) -> list[tuple[Enrollment, Decimal]]:
     """Each unpaid borrowed enrollment in scope with its unsettled debt."""
-    scope: dict[str, object] = {"tenant_id": tenant_id, "is_deleted": False}
-    if workspace_id:
-        scope["workspace_id"] = workspace_id
-    elif user_id:
-        scope["user_id"] = user_id
+    scope: dict[str, object] = {
+        "tenant_id": tenant_id,
+        "is_deleted": False,
+        **scope_query(user_id, workspace_id),
+    }
 
     query: dict[str, object] = {
         **scope,
