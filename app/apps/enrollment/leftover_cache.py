@@ -46,12 +46,12 @@ _client: Redis | None = None
 
 def set_client(client: Redis | None) -> None:
     """Inject a client (tests), or ``None`` to reset to the configured one."""
-    global _client  # ruff: ignore[global-statement]
+    global _client
     _client = client
 
 
 def _get_client() -> Redis | None:
-    global _client  # ruff: ignore[global-statement]
+    global _client
     if _client is None and Settings.redis_uri:
         _client = Redis.from_url(
             Settings.redis_uri,
@@ -97,18 +97,39 @@ async def get_many(
             for uid, raw in zip(enrollment_ids, raw_values, strict=True)
             if raw is not None
         }
-    except Exception:  # ruff: ignore[blind-except]
+    except Exception:
         logger.warning("leftover cache read failed; using database", exc_info=True)
         return {}
 
 
+async def invalidate(enrollment_ids: list[str]) -> bool:
+    """
+    Remove entries so the next reader loads the database. ``True`` when done
+    (or when there is no cache), ``False`` when Redis could not be reached.
+    """
+    client = _get_client()
+    if client is None or not enrollment_ids:
+        return True
+    try:
+        await client.delete(*[KEY_PREFIX + uid for uid in enrollment_ids])
+    except Exception:
+        logger.warning("leftover cache invalidate failed", exc_info=True)
+        return False
+    return True
+
+
 async def set_many(
     entries: dict[str, tuple[int, list[Bundle] | None]],
-) -> None:
-    """Store ``{enrollment_id: (usage_ts, bundles)}`` unless a newer entry exists."""
+) -> bool:
+    """
+    Store ``{enrollment_id: (usage_ts, bundles)}`` unless a newer entry exists.
+
+    ``True`` when written (or when there is no cache), ``False`` when Redis
+    failed; most callers ignore it (the entry then expires by itself).
+    """
     client = _get_client()
     if client is None or not entries:
-        return
+        return True
     try:
         async with client.pipeline(transaction=False) as pipe:
             for uid, (ts, bundles) in entries.items():
@@ -121,5 +142,7 @@ async def set_many(
                     TTL_SECONDS,
                 )
             await pipe.execute()
-    except Exception:  # ruff: ignore[blind-except]
+    except Exception:
         logger.warning("leftover cache write failed", exc_info=True)
+        return False
+    return True

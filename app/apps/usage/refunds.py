@@ -131,6 +131,26 @@ async def close_credit_entry(enrollment: Enrollment) -> None:
         await enrollment.set({"status": "inactive"})
 
 
+async def leftover_db(enrollment: Enrollment) -> list[Bundle]:
+    """The entry's leftover from the database (latest usage), not the cache."""
+    latest = await Usage.get_latest_leftovers([enrollment.uid])
+    return latest[enrollment.uid][1] if enrollment.uid in latest else enrollment.bundles
+
+
+def is_unusable(enrollment: Enrollment, now: datetime) -> bool:
+    """
+    A pack that can no longer be drawn from: expired, deactivated or deleted.
+
+    Coins put back on it would be hidden, so they are treated like those of an
+    expired pack (moved to an active pack, or the fallback with a warning).
+    """
+    return not _is_credit(enrollment) and (
+        is_expired(enrollment, now)
+        or enrollment.is_deleted
+        or enrollment.status != "active"
+    )
+
+
 def is_expired(enrollment: Enrollment, now: datetime) -> bool:
     """A pack (not a credit entry) whose end date has passed."""
     return (
@@ -184,9 +204,16 @@ async def find_active_pack(
     asset: str,
     variant: str | None,
     exclude: set[str] = frozenset(),
+    allow_trial: bool = False,
+    lockable: set[str] | None = None,
 ) -> Enrollment | None:
     """
     The pack to credit instead of an expired one, inside one billing owner.
+
+    The transcribe-only trial pack is skipped unless ``allow_trial`` (the
+    refunded usage was a transcription): coins there cannot pay for other use.
+    With ``lockable``, only packs whose lock key is in the set qualify, so the
+    cancel never writes to a pack it did not lock.
 
     The owner is the one of the expired (source) entry: its team, or, for a
     personal entry, the user's personal packs (a team pack the user bought
@@ -199,11 +226,17 @@ async def find_active_pack(
     query = Enrollment.get_active_enrollments_base_query(
         tenant_id=tenant_id, asset=asset, **scope
     )
-    query["acquisition_type"] = {"$in": list(AcquisitionType.normal_types())}
+    types = [
+        t
+        for t in AcquisitionType.normal_types()
+        if allow_trial or t != AcquisitionType.trial
+    ]
+    query["acquisition_type"] = {"$in": types}
     candidates = [
         pack
         for pack in await Enrollment.find(query).to_list()
         if pack.uid not in exclude
+        and (lockable is None or f"{tenant_id}:enrollment:{pack.uid}" in lockable)
         and billing_owner(pack.user_id, pack.workspace_id) == owner
         and not (pack.meta_data and pack.meta_data.get("settlement_only"))
         and enrollment_matches_consumption(pack.variant, variant)
@@ -213,6 +246,11 @@ async def find_active_pack(
         key=lambda p: (p.expire_at is None, p.expire_at or datetime.max, p.uid),
         default=None,
     )
+
+
+def allows_trial(asset: str, meta_data: dict | None) -> bool:
+    """Whether a usage may be paid from the trial pack (a transcription)."""
+    return asset == "coin" and (meta_data or {}).get("service") == "transcribe"
 
 
 def refund_logger() -> logging.Logger:
@@ -336,6 +374,8 @@ class ReversalPlan:
     redirected: dict[str, dict[str, str]] = field(default_factory=dict)
     no_active_pack: list[str] = field(default_factory=list)
     manual_credit: bool = False
+    # Lock keys held by the cancel; a redirect target must be one of them.
+    lockable: set[str] | None = None
 
     def meta_data(self, original: dict | None) -> dict | None:
         extra: dict = {}
@@ -351,8 +391,10 @@ class ReversalPlan:
         return {**(original or {}), **extra} if extra else original
 
     async def leftover_of(self, entry: Enrollment) -> list[Bundle]:
+        # From the database, never the cache: a refund decides from the source
+        # of truth (a stale cache entry must not shape what is written).
         line = self.lines.get(entry.uid)
-        return line.leftover_bundles if line else await entry.get_leftover_bundles()
+        return line.leftover_bundles if line else await leftover_db(entry)
 
     def put(self, entry_id: str, amount: Decimal, leftover: list[Bundle]) -> None:
         line = self.lines.get(entry_id)
@@ -380,6 +422,8 @@ async def _redirect_expired(
             asset=item.asset,
             variant=item.variant,
             exclude={entry.uid},
+            allow_trial=allows_trial(item.asset, item.meta_data),
+            lockable=plan.lockable,
         )
         if allow
         else None
@@ -425,16 +469,21 @@ async def _plan_wallet(
 
 
 async def _build(
-    item: Usage, entries: dict[str, Enrollment], cancel_key: str, *, allow: bool
+    item: Usage,
+    entries: dict[str, Enrollment],
+    cancel_key: str,
+    *,
+    allow: bool,
+    lockable: set[str] | None = None,
 ) -> ReversalPlan:
-    plan = ReversalPlan()
+    plan = ReversalPlan(lockable=lockable)
     now = datetime.now()
     for consumption in item.consumptions:
         entry = entries.get(consumption.enrollment_id)
         if not entry:
             continue
         key = f"{cancel_key}:{entry.uid}"
-        if is_expired(entry, now) and await _redirect_expired(
+        if is_unusable(entry, now) and await _redirect_expired(
             plan, item, entry, consumption.amount, allow=allow
         ):
             await _plan_wallet(item, entry, Decimal(0), key)
@@ -487,7 +536,11 @@ async def _targets_still_active(plan: ReversalPlan, tenant_id: str) -> bool:
 
 
 async def plan_reversal(
-    *, tenant_id: str, item: Usage, cancel_key: str
+    *,
+    tenant_id: str,
+    item: Usage,
+    cancel_key: str,
+    lockable: set[str] | None = None,
 ) -> ReversalPlan:
     """
     Work out the reversal of ``item`` and make the side records it needs.
@@ -509,11 +562,10 @@ async def plan_reversal(
         e.uid: e
         for e in await Enrollment.find({
             "uid": {"$in": [c.enrollment_id for c in item.consumptions]},
-            "is_deleted": False,
-        }).to_list()
+        }).to_list()  # deleted packs too: their coins must not vanish
     }
     for _ in range(3):
-        plan = await _build(item, entries, cancel_key, allow=True)
+        plan = await _build(item, entries, cancel_key, allow=True, lockable=lockable)
         if await _targets_still_active(plan, tenant_id):
             return plan
-    return await _build(item, entries, cancel_key, allow=False)
+    return await _build(item, entries, cancel_key, allow=False, lockable=lockable)
