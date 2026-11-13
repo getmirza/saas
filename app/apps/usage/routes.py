@@ -15,7 +15,7 @@ from utils.not_found import NotFoundIs404Mixin
 from . import usage_lock
 from .actor import usage_actor
 from .models import Usage
-from .refunds import plan_reversal, refund_logger
+from .refunds import RefundConflictError, plan_reversal, refund_logger
 from .schemas import UsageCreateSchema, UsageSchema
 from .services import record_usage
 
@@ -268,11 +268,20 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             "is_deleted": False,
         })
         if existing:
+            # A crash after the reversal was saved but before its leftover
+            # reached the cache is repaired here: publishing again is safe
+            # (an older write never replaces a newer one).
+            await existing.write_through_leftover_cache()
             return existing
 
-        plan = await plan_reversal(
-            tenant_id=user.tenant_id, item=item, cancel_key=cancel_key
-        )
+        try:
+            plan = await plan_reversal(
+                tenant_id=user.tenant_id, item=item, cancel_key=cancel_key
+            )
+        except RefundConflictError as error:
+            raise BaseHTTPException(
+                status_code=409, error_code="refund_conflict", message=str(error)
+            ) from error
         cancel_consumptions = list(plan.lines.values())
         not_given_back = plan.not_given_back
 
@@ -310,6 +319,7 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
                 "is_deleted": False,
             })
             if existing:
+                await existing.write_through_leftover_cache()
                 return existing
             raise
         return cancel_item

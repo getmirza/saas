@@ -476,3 +476,149 @@ async def test_an_empty_workspace_id_counts_as_personal(
 
     assert await _leftover(team) == Decimal(1)
     assert await _leftover(blank) + await _leftover(none) == Decimal(4)
+
+
+# ------------------------------------------------------- final review probes
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("billing_rows")
+async def test_a_partly_paid_then_invoiced_charge_splits_before_it_flags(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    """Pay 1 of 4.5, invoice the other 3.5: 1 to the wallet, 3.5 flagged."""
+    usage = await _charge(tenant, "4.5", 99801)
+    await _settle(tenant, "1")
+    await issue_monthly_invoices(tenant_id=tenant, force=True)
+    entry, invoice = await _invoice_of(usage)
+
+    result = await _cancel(authenticated_client, usage)
+
+    kept = result["meta_data"]["refund_not_given_back"][entry.uid]
+    assert (kept["amount"], kept["reason"], kept["invoice_id"]) == (
+        "3.5",
+        "invoiced",
+        invoice.uid,
+    )
+    assert kept["manual_credit_needed"] == "true"
+    assert Decimal(kept["wallet_amount"]) == Decimal(1)
+    assert result["meta_data"]["manual_credit_needed"] is True
+    wallets = await _wallet_packs(tenant)
+    assert sum((p.bundles[0].quota for p in wallets), Decimal(0)) == Decimal(1)
+    _, same = await _invoice_of(usage)
+    assert same.coin_amount == Decimal("3.5")  # as issued: debt after the payment
+    assert (await _snapshot(tenant))[1] == Decimal("3.5")  # debt unchanged
+
+
+@pytest.mark.asyncio
+async def test_redirected_coins_on_a_pack_are_not_treated_as_paid(
+    authenticated_client: httpx.AsyncClient,
+    tenant: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A 5-coin pack gets 2 redirected coins and all 7 are spent. Cancelling that
+    usage must give all 7 back, no 2-coin wallet. After a crash before the
+    reversal is saved and an expiry, the retry must not create value twice.
+    """
+    old = await _pack(tenant, "2")
+    first = await _charge(tenant, "2", 99802)
+    await _expire(old)
+    target = await _pack(tenant, "5")
+    await _cancel(authenticated_client, first)  # 2 coins redirected onto target
+    second = await _charge(tenant, "7", 99803)
+    original = Usage.save
+
+    async def crash(self: Usage, *args: object, **kwargs: object) -> object:
+        if self.idempotency_key == f"cancel:{second.uid}":
+            raise RuntimeError("injected before the reversal is saved")
+        return await original(self, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(Usage, "save", crash)
+        with pytest.raises(RuntimeError):
+            await _cancel(authenticated_client, second)
+    wallets = [
+        p
+        for p in await _wallet_packs(tenant)
+        if (p.meta_data or {}).get("wallet_refund")
+    ]
+    assert wallets == []  # nothing was invented
+    await _expire(target)
+    await _pack(tenant, "1")
+
+    await _cancel(authenticated_client, second)
+
+    assert (await _snapshot(tenant))[0] == Decimal(8)  # 1 + the 7 refunded, once
+
+
+@pytest.mark.asyncio
+async def test_a_stray_wallet_from_an_earlier_attempt_fails_loudly(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    """A wallet from an attempt that no longer matches the plan is not ignored."""
+    usage = await _charge(tenant, "4.5", 99806)  # unpaid: the plan has no wallet
+    entry = usage.consumptions[0].enrollment_id
+    await refunds.grant_wallet_coins(
+        tenant_id=tenant,
+        user_id=USER,
+        workspace_id=None,
+        asset="coin",
+        amount=Decimal(1),
+        variant=None,
+        key=f"refund-paid:cancel:{usage.uid}:{entry}",
+    )
+
+    response = await authenticated_client.post(f"/usages/{usage.uid}/cancel")
+
+    assert response.status_code == 409
+    assert (await _snapshot(tenant))[1] == Decimal("4.5")  # nothing was refunded
+
+
+@pytest.mark.asyncio
+async def test_a_pack_whose_workspace_is_the_users_own_id_is_personal(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    """workspace_id == user_id is the personal workspace (as in PR #12)."""
+    old = await _pack(tenant, "2", workspace_id=USER)
+    usage = await _charge(tenant, "2", 99804)
+    await _expire(old)
+    active = await _pack(tenant, "1")  # personal, no workspace id
+
+    await _cancel(authenticated_client, usage)
+
+    assert await _leftover(active) == Decimal(3)
+
+
+@pytest.mark.asyncio
+async def test_a_crash_after_the_reversal_is_saved_is_repaired_by_the_retry(
+    authenticated_client: httpx.AsyncClient,
+    tenant: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reversal saved, cache update crashed: the retry publishes the leftover."""
+    from apps.enrollment import leftover_cache
+
+    usage = await _charge(tenant, "4.5", 99805)
+    entry = usage.consumptions[0].enrollment_id
+    original = leftover_cache.set_many
+
+    async def crash(entries: dict) -> None:
+        # The usage's own write-through is skipped once, like a Redis outage.
+        if entry in entries and entries[entry][1] == [] and not crashed:
+            return await original(entries)
+        if entry in entries and entries[entry][1]:
+            crashed.append(1)
+            raise RuntimeError("injected after the reversal DB save, before the cache")
+        return await original(entries)
+
+    crashed: list[int] = []
+    with monkeypatch.context() as m:
+        m.setattr(leftover_cache, "set_many", crash)
+        with pytest.raises(RuntimeError):
+            await _cancel(authenticated_client, usage)
+    assert crashed
+
+    await _cancel(authenticated_client, usage)
+
+    assert (await _snapshot(tenant))[1] == Decimal(0)
