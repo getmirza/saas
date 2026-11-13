@@ -581,3 +581,164 @@ async def test_recovery_never_takes_a_row_that_a_newer_invoice_holds(
     }
     assert rows[one.uid] == newer.uid
     assert list(rows.values()).count(saved.uid) == 1
+
+
+# --- Team invoice found by workspace; recovery after rows vanished ---
+
+
+def _interrupt_tagging_of(monkeypatch: pytest.MonkeyPatch, row_uid: str) -> None:
+    """Stop the tagging that includes ``row_uid``; other tagging runs normally."""
+    from apps.billing import invoice_services
+
+    original = invoice_services._bill_debt
+
+    async def stop(ids: list[str], invoice_id: str, due_date: datetime) -> None:
+        if row_uid in ids:
+            monkeypatch.undo()
+            raise RuntimeError("interrupted")
+        await original(ids, invoice_id, due_date)
+
+    monkeypatch.setattr(invoice_services, "_bill_debt", stop)
+
+
+async def _borrowed_row(tenant: str, user: str, workspace: str | None) -> Enrollment:
+    rows = await Enrollment.find({
+        "tenant_id": tenant,
+        "user_id": user,
+        "workspace_id": workspace,
+        "acquisition_type": "borrowed",
+    }).to_list()
+    return rows[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["deleted", "settled"])
+async def test_team_invoice_is_found_when_its_oldest_row_stops_counting(
+    tenant_id: str, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    # Team T: alice owes 2 (older), bob owes 3. The run saves the team invoice
+    # (filed under alice) and stops. Alice's row then leaves the debt.
+    team, alice, bob = f"ws-{uuid4()}", f"alice-{uuid4()}", f"bob-{uuid4()}"
+    await _borrow(tenant_id, alice, "2", workspace=team)
+    await _borrow(tenant_id, bob, "3", workspace=team)
+    bob_row = await _borrowed_row(tenant_id, bob, team)
+    _interrupt_tagging_of(monkeypatch, bob_row.uid)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        await _run(tenant_id, REFERENCE)
+    alice_row = await _borrowed_row(tenant_id, alice, team)
+    change = {"is_deleted": True} if how == "deleted" else {"paid_at": datetime.now()}
+    await alice_row.set(change)
+
+    await _run(tenant_id, REFERENCE)
+    await _run(tenant_id, NEXT_MONTH)
+
+    invoices = await _invoices(tenant_id)
+    open_invoices = [i for i in invoices if i.status == InvoiceStatus.pending]
+    assert len(invoices) == 1  # never a second invoice for this team and period
+    assert [i.coin_amount for i in open_invoices] == [Decimal(3)]
+    assert (await Enrollment.get_by_uid(bob_row.uid)).invoice_id == invoices[0].uid
+
+
+@pytest.mark.asyncio
+async def test_debt_refunded_in_the_crash_gap_does_not_leave_an_unflagged_invoice(
+    tenant_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The refund of a charge makes its debt 0 while the lock is down. On main
+    # the cancel route does not yet reduce a borrowed debt (that is PR #11), so
+    # the test gives the row the same end state: its settled amount covers it.
+    user = f"crash-gap-{uuid4()}"
+    await _borrow(tenant_id, user, "3")
+    row = await _borrowed_row(tenant_id, user, None)
+    _interrupt_tagging_of(monkeypatch, row.uid)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        await _run(tenant_id, REFERENCE)
+    await row.set({"meta_data": {"settled_debt": "3"}})
+
+    await _run(tenant_id, REFERENCE)
+    await _run(tenant_id, NEXT_MONTH)
+
+    (invoice,) = await _invoices(tenant_id)
+    assert invoice.status == InvoiceStatus.void  # untouched and nothing is owed
+    adjustment = invoice.meta_data["adjustments"][0]
+    assert adjustment["action"] == "voided"
+    assert Decimal(adjustment["excess_coins"]) == Decimal(3)
+    assert (await Enrollment.get_by_uid(row.uid)).invoice_id is None
+
+
+@pytest.mark.asyncio
+async def test_partly_gone_debt_reduces_an_untouched_invoice(
+    tenant_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user = f"user-{uuid4()}"
+    await _borrow(tenant_id, user, "3")
+    await _borrow(tenant_id, user, "1")
+    rows = await Enrollment.find({"tenant_id": tenant_id}).to_list()
+    _interrupt_tagging_of(monkeypatch, rows[0].uid)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        await _run(tenant_id, REFERENCE)
+    gone = next(r for r in rows if r.bundles[0].quota == 3)
+    await gone.set({"paid_at": datetime.now()})
+
+    await _run(tenant_id, REFERENCE)
+    await _run(tenant_id, REFERENCE)  # a second recovery changes nothing more
+
+    (invoice,) = await _invoices(tenant_id)
+    assert (invoice.status, invoice.coin_amount) == (InvoiceStatus.pending, Decimal(1))
+    assert invoice.irr_amount == Decimal(1000)
+    assert [a["action"] for a in invoice.meta_data["adjustments"]] == ["reduced"]
+
+
+@pytest.mark.asyncio
+async def test_touched_invoice_is_flagged_for_manual_credit_not_changed(
+    tenant_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user = f"user-{uuid4()}"
+    await _borrow(tenant_id, user, "3")
+    await _borrow(tenant_id, user, "1")
+    rows = await Enrollment.find({"tenant_id": tenant_id}).to_list()
+    _interrupt_tagging_of(monkeypatch, rows[0].uid)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        await _run(tenant_id, REFERENCE)
+    (invoice,) = await _invoices(tenant_id)
+    await invoice.set({"purchase_id": "purchase-in-flight"})
+    gone = next(r for r in rows if r.bundles[0].quota == 3)
+    await gone.set({"paid_at": datetime.now()})
+
+    await _run(tenant_id, REFERENCE)
+    await _run(tenant_id, REFERENCE)
+
+    (invoice,) = await _invoices(tenant_id)
+    assert (invoice.status, invoice.coin_amount) == (InvoiceStatus.pending, Decimal(4))
+    assert [a["action"] for a in invoice.meta_data["adjustments"]] == ["flagged"]
+    assert Decimal(invoice.meta_data["manual_credit_coins"]) == Decimal(3)
+
+
+@pytest.mark.asyncio
+async def test_invoice_responses_do_not_expose_debt_row_ids(
+    authenticated_client: object, constants: object
+) -> None:
+    invoice = await Invoice(
+        tenant_id=constants.tenant_id_1,
+        user_id=constants.user_id_1_1,
+        period_jalali="1405/09",
+        coin_amount=Decimal(2),
+        irr_amount=Decimal(2000),
+        due_date=datetime(2026, 12, 1),
+        meta_data={
+            "enrollment_ids": ["row-a", "row-b"],
+            "enrollment_coins": {"row-a": "1", "row-b": "1"},
+            "manual_credit_coins": "1",
+        },
+    ).save()
+    try:
+        detail = await authenticated_client.get(f"/invoices/{invoice.uid}")
+        listing = await authenticated_client.get("/invoices?limit=50")
+    finally:
+        await invoice.delete()
+
+    assert detail.status_code == 200, detail.text
+    listed = next(i for i in listing.json()["items"] if i["uid"] == invoice.uid)
+    for body in (detail.json(), listed):
+        assert "enrollment_ids" not in str(body)
+        assert "enrollment_coins" not in str(body)
+        assert body["meta_data"] == {"manual_credit_coins": "1"}

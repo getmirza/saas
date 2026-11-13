@@ -6,6 +6,14 @@ from fastapi_mongo_base.schemas import TenantUserEntitySchema
 from fastapi_mongo_base.utils.bsontools import decimal_amount
 from pydantic import BaseModel, Field, field_validator
 
+# Keys of Invoice.meta_data written by the invoice run.
+COVERED_IDS_KEY = "enrollment_ids"  # internal: debt rows the amount was built from
+COVERED_COINS_KEY = "enrollment_coins"  # internal: coins per row at issue time
+ADJUSTMENTS_KEY = "adjustments"  # audit of reductions, voids and flags
+MANUAL_CREDIT_KEY = "manual_credit_coins"  # coins to credit by hand
+# Only these keys leave the service; row ids stay inside.
+PUBLIC_META_KEYS = frozenset({ADJUSTMENTS_KEY, MANUAL_CREDIT_KEY})
+
 
 class InvoiceStatus(StrEnum):
     pending = "pending"
@@ -39,7 +47,12 @@ class InvoiceSchema(InvoiceCreateSchema, TenantUserEntitySchema):
 
 
 class InvoiceResponseSchema(InvoiceSchema):
-    pass
+    @field_validator("meta_data")
+    @classmethod
+    def hide_internal_meta(cls, value: dict | None) -> dict | None:
+        if value is None:
+            return None
+        return {k: v for k, v in value.items() if k in PUBLIC_META_KEYS}
 
 
 class InvoiceIssueResponse(BaseModel):

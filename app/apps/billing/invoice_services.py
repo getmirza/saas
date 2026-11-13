@@ -1,3 +1,4 @@
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -6,20 +7,25 @@ from typing import Final
 import pytz
 from persiantools.jdatetime import JalaliDateTime
 
+from apps.billing.settlement import enrollment_debt
 from apps.config.models import Configuration
 from apps.enrollment.billing_snapshot import debt_by_enrollment
 from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import AcquisitionType
 
 from .invoice_models import Invoice
-from .invoice_schemas import InvoiceStatus
+from .invoice_schemas import (
+    ADJUSTMENTS_KEY,
+    COVERED_COINS_KEY,
+    COVERED_IDS_KEY,
+    MANUAL_CREDIT_KEY,
+    InvoiceStatus,
+)
 
 TEHRAN: Final = pytz.timezone("Asia/Tehran")
 DEFAULT_COIN_UNIT_PRICE_IRR: Final = Decimal("1000")
 DEFAULT_INVOICE_DUE_DAYS: Final = 10
-# An invoice keeps the ids of the debt rows its amount was built from, saved in
-# the same write, so a run that stopped before tagging can be completed exactly.
-COVERED_IDS_KEY: Final = "enrollment_ids"
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,12 +114,24 @@ async def _debt_scopes(tenant_id: str | None) -> list[_DebtScope]:
 
 
 def _invoice_scope_query(scope: _DebtScope) -> dict[str, object]:
+    if scope.workspace_id:
+        # A team's invoice is found by the team, not by the member it is filed
+        # under: that member (the oldest unpaid row's user) can change or leave.
+        return {
+            "tenant_id": scope.tenant_id,
+            "workspace_id": scope.workspace_id,
+            # A personal invoice filed under the user's own workspace id has the
+            # same workspace value as a team named after that user: not ours.
+            "user_id": {"$ne": scope.workspace_id},
+            "asset": "coin",
+            "is_deleted": False,
+        }
     return {
         "tenant_id": scope.tenant_id,
         "user_id": scope.user_id,
         # Invoices issued with an empty workspace id, or under the user's own
         # workspace id, are personal ones too.
-        "workspace_id": scope.workspace_id or {"$in": [None, "", scope.user_id]},
+        "workspace_id": {"$in": [None, "", scope.user_id]},
         "asset": "coin",
         "is_deleted": False,
     }
@@ -175,29 +193,47 @@ def _covered_ids(invoice: Invoice) -> list[str]:
     return list((invoice.meta_data or {}).get(COVERED_IDS_KEY) or [])
 
 
-async def _complete_interrupted_tagging(invoice: Invoice) -> None:
+def _covered_coins(invoice: Invoice) -> dict[str, Decimal]:
+    stored = (invoice.meta_data or {}).get(COVERED_COINS_KEY) or {}
+    return {uid: Decimal(str(coins)) for uid, coins in stored.items()}
+
+
+async def _complete_interrupted_tagging(  # ruff: ignore[complex-structure] -- one pass keeps the row rules together
+    invoice: Invoice,
+) -> None:
     """
-    Tag exactly the debt rows an open invoice was built from.
+    Tag exactly the debt rows an open invoice was built from, and only those
+    that still owe something.
 
     A run saves the invoice, then tags its debt, in two writes. If the run
-    stopped between them, some or all rows are untagged. Whatever is tagged
-    already, those rows belong to this invoice, so they are tagged now and the
-    next run cannot bill them again. A row is left alone when it is tagged with
-    an open invoice or with a paid invoice newer than this one: it moved on
-    legitimately. A row tagged with a void, missing, or older paid invoice is
-    the debt this invoice replaced, so it is taken over.
+    stopped between them, some or all rows are untagged. Those rows belong to
+    this invoice, so they are tagged now and the next run cannot bill them
+    again. A row that is tagged already is left alone (an open invoice is not
+    reduced when its tagged rows are settled another way: same as before). A
+    row tagged with a void, missing, or older paid invoice is the debt this
+    invoice replaced, so it is taken over; one tagged with an open or newer
+    paid invoice moved on and is not.
+
+    A row that no longer owes (cancelled, refunded, paid, deleted) is not
+    tagged. Its coins were in the invoice amount, so the invoice is reduced (or
+    voided) when untouched, and flagged for a manual credit otherwise. Never a
+    silent mismatch.
     """
     ids = _covered_ids(invoice)
     if not ids:
         return
-    rows = await Enrollment.find({
-        "tenant_id": invoice.tenant_id,
-        "uid": {"$in": ids},
-        "is_deleted": False,
-        "paid_at": {"$in": [None, False]},
-    }).to_list()
+    coins = _covered_coins(invoice)
+    rows = {
+        row.uid: row
+        for row in await Enrollment.find({
+            "tenant_id": invoice.tenant_id,
+            "uid": {"$in": ids},
+        }).to_list()
+    }
     holders = {
-        r.invoice_id for r in rows if r.invoice_id and r.invoice_id != invoice.uid
+        row.invoice_id
+        for row in rows.values()
+        if row.invoice_id and row.invoice_id != invoice.uid
     }
     others = (
         {
@@ -215,8 +251,6 @@ async def _complete_interrupted_tagging(invoice: Invoice) -> None:
         tag = row.invoice_id
         if not tag:
             return True
-        if tag == invoice.uid:
-            return False
         other = others.get(tag)
         if other is None or other.is_deleted or other.status == InvoiceStatus.void:
             return True
@@ -225,9 +259,102 @@ async def _complete_interrupted_tagging(invoice: Invoice) -> None:
             and other.created_at <= invoice.created_at
         )
 
-    todo = [row.uid for row in rows if takeable(row)]
+    candidates = [
+        row
+        for row in rows.values()
+        if row.invoice_id != invoice.uid and not row.is_deleted and not row.paid_at
+    ]
+    leftovers = (
+        await Enrollment.get_leftover_bundles_map(candidates) if candidates else {}
+    )
+    keep: dict[str, Decimal] = {}
+    todo: list[str] = []
+    excess = Decimal(0)
+    for uid in ids:
+        row = rows.get(uid)
+        issued = coins.get(uid, Decimal(0))
+        if row is not None and row.invoice_id == invoice.uid:
+            keep[uid] = issued
+            continue
+        debt = Decimal(0)
+        if row is not None and not row.is_deleted and not row.paid_at:
+            debt = await enrollment_debt(
+                row, asset="coin", leftover_bundles=leftovers[row.uid]
+            )
+        if debt <= 0 or not takeable(row):
+            excess += issued
+            continue
+        keep[uid] = min(issued, debt) if issued else debt
+        excess += max(issued - debt, Decimal(0))
+        todo.append(uid)
+
+    if excess > 0:
+        await _reconcile_invoice(invoice, keep, excess)
     if todo:
         await _bill_debt_by_ids(todo, invoice.uid, invoice.due_date)
+        logger.info(
+            "invoice.recovery.tagged invoice=%s tenant=%s rows=%d",
+            invoice.uid,
+            invoice.tenant_id,
+            len(todo),
+        )
+
+
+async def _reconcile_invoice(
+    invoice: Invoice, keep: dict[str, Decimal], excess: Decimal
+) -> None:
+    """
+    Take ``excess`` coins of vanished debt out of an invoice, visibly.
+
+    Untouched (no purchase or enrollment linked): reduce it, or void it when
+    nothing is owed. Touched (a payment may be in flight): leave the amount and
+    flag the exact coins for a manual credit. Either way the change is written
+    to ``meta_data[adjustments]`` and logged, and the rows no longer listed
+    cannot be subtracted twice.
+    """
+    was = invoice.coin_amount
+    now_coins = max(was - excess, Decimal(0))
+    touched = bool(invoice.purchase_id or invoice.enrollment_id)
+    meta = dict(invoice.meta_data or {})
+    meta[COVERED_IDS_KEY] = list(keep)
+    meta[COVERED_COINS_KEY] = {uid: str(value) for uid, value in keep.items()}
+    if touched:
+        action = "flagged"
+        meta[MANUAL_CREDIT_KEY] = str(
+            Decimal(str(meta.get(MANUAL_CREDIT_KEY, 0))) + excess
+        )
+    elif now_coins <= 0:
+        action = "voided"
+        invoice.status = InvoiceStatus.void
+    else:
+        action = "reduced"
+        invoice.irr_amount = (invoice.irr_amount * now_coins / was).quantize(
+            Decimal("1")
+        )
+        invoice.coin_amount = now_coins
+    meta[ADJUSTMENTS_KEY] = [
+        *meta.get(ADJUSTMENTS_KEY, []),
+        {
+            "at": datetime.now(TEHRAN).isoformat(),
+            "action": action,
+            "excess_coins": str(excess),
+            "was_coins": str(was),
+            "now_coins": str(invoice.coin_amount),
+            "reason": "debt_gone_before_tagging",
+        },
+    ]
+    invoice.meta_data = meta
+    await invoice.save()
+    logger.warning(
+        "invoice.recovery.adjusted invoice=%s tenant=%s action=%s "
+        "excess_coins=%s was_coins=%s now_coins=%s",
+        invoice.uid,
+        invoice.tenant_id,
+        action,
+        excess,
+        was,
+        invoice.coin_amount,
+    )
 
 
 async def _bill_debt_by_ids(
@@ -262,7 +389,7 @@ async def issue_monthly_invoices(
         open_invoices = await _open_invoices(scope)
         for open_invoice in reversed(open_invoices):  # oldest first
             await _complete_interrupted_tagging(open_invoice)
-        if open_invoices and not _covered_ids(open_invoices[0]):
+        if open_invoices and COVERED_IDS_KEY not in (open_invoices[0].meta_data or {}):
             # Issued before invoices kept their row ids.
             await _attach_untagged_debt(scope, open_invoices[0])
 
@@ -324,7 +451,12 @@ async def issue_monthly_invoices(
             coin_amount=debt,
             irr_amount=(debt * rate).quantize(Decimal("1")),
             due_date=due_date,
-            meta_data={COVERED_IDS_KEY: [enrollment.uid for enrollment, _ in unbilled]},
+            meta_data={
+                COVERED_IDS_KEY: [enrollment.uid for enrollment, _ in unbilled],
+                COVERED_COINS_KEY: {
+                    enrollment.uid: str(debt) for enrollment, debt in unbilled
+                },
+            },
         ).save()
         await _bill_debt(
             [enrollment.uid for enrollment, _ in unbilled], invoice.uid, due_date
