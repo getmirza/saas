@@ -26,7 +26,7 @@
 .hypothesis/
 __pycache__/
 *.py[cod]
-.venv/
+.venv
 venv/
 node_modules/
 .next/
