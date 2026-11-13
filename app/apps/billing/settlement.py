@@ -28,7 +28,7 @@ async def enrollment_debt(
     leftover_bundles: list[Bundle] | None = None,
 ) -> Decimal:
     if leftover_bundles is None:
-        leftover_bundles = await enrollment.get_leftover_bundles()
+        leftover_bundles = await enrollment.get_leftover_bundles(fresh=True)
     initial = sum(
         bundle.quota for bundle in enrollment.bundles if bundle.asset == asset
     )

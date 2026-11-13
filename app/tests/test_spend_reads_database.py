@@ -9,7 +9,7 @@ millisecond are still chained in a fixed order.
 
 import asyncio
 import inspect
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 import httpx
@@ -19,7 +19,7 @@ from apps.billing import invoice_services, settlement
 from apps.config.models import Configuration
 from apps.enrollment import billing_snapshot, leftover_cache
 from apps.enrollment.models import Enrollment
-from apps.enrollment.schemas import Bundle
+from apps.enrollment.schemas import AcquisitionType, Bundle
 from apps.usage import services
 from apps.usage.models import Usage
 from apps.usage.services import record_usage
@@ -149,24 +149,94 @@ async def test_a_stale_prepaid_balance_cannot_change_a_spend_either_way(
 
 @pytest.mark.asyncio
 async def test_no_deciding_path_reads_redis(
-    tenant: str, leftover_redis: object, monkeypatch: pytest.MonkeyPatch
+    authenticated_client: httpx.AsyncClient,
+    tenant: str,
+    leftover_redis: object,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Spend (prepaid, credit), payment and invoice run: Redis is never READ."""
+    """
+    Spends (prepaid, credit, team), a payment, an invoice run and a cancel
+    (a refund with a redirect to an active pack): Redis is never READ.
+    """
 
     async def forbidden(*args: object, **kwargs: object) -> None:
         await asyncio.sleep(0)
         raise AssertionError("a deciding path read Redis")
 
+    team, member = "guard-team", "guard-member"  # the member owns the team packs
+
+    async def team_pack(quota: str, days: float) -> None:
+        await Enrollment(
+            tenant_id=tenant,
+            user_id=member,
+            workspace_id=team,
+            status="active",
+            acquisition_type=AcquisitionType.gifted,
+            price=Decimal(0),
+            start_at=datetime.now() - timedelta(minutes=5),
+            expire_at=datetime.now() + timedelta(days=days),
+            bundles=[Bundle(asset="coin", quota=Decimal(quota))],
+        ).save()
+
     await _limit(tenant, 100)
     await _pack(tenant, "3")
+    await team_pack("2", 0.04)
+    await team_pack("5", 9)
     monkeypatch.setattr(leftover_cache, "get_many", forbidden)
 
     await _spend(tenant, "2", "guard-prepaid", borrow=False)
-    await _spend(tenant, "5", "guard-credit")  # 1 from the pack, 4 on credit
+    credit = await _spend(tenant, "5", "guard-credit")  # 1 from the pack, 4 on credit
+    team_spend = await record_usage(  # a team spend, drawn from the team pack
+        tenant_id=tenant,
+        user_id=member,
+        workspace_id=team,
+        asset="coin",
+        amount=Decimal(2),
+        borrow=False,
+        idempotency_key="guard-team",
+    )
+    drawn = next(c for c in team_spend.consumptions if c.amount > 0)
+    used = await Enrollment.find_one({"uid": drawn.enrollment_id})
+    assert used.workspace_id == team  # drawn from a team pack
     await settlement.settle_borrowed_debt(
         tenant_id=tenant, user_id=USER, asset="coin", amount=Decimal(1)
     )
     await invoice_services.issue_monthly_invoices(tenant_id=tenant, force=True)
+    await used.set({"expire_at": datetime.now() - timedelta(minutes=1)})
+    assert (  # a cancel: plan, redirect to the active team pack, cache clearing
+        await authenticated_client.post(f"/usages/{team_spend.uid}/cancel")
+    ).status_code == 200
+    assert (
+        await authenticated_client.post(f"/usages/{credit.uid}/cancel")
+    ).status_code == 200
+    for model in (Usage, Enrollment):
+        for row in await model.find({"tenant_id": tenant, "user_id": member}).to_list():
+            await row.delete()
+
+
+def test_only_display_code_calls_the_cached_balance_read() -> None:
+    """
+    Static guard (AST): outside the display modules every call of the balance
+    read states ``fresh=``; a one-line or multi-line cached read fails here.
+    """
+    import ast
+    import pathlib
+
+    root = pathlib.Path(services.__file__).parent.parent
+    display = {"enrollment/routes.py", "enrollment/models.py"}
+    names = {"get_leftover_bundles_map", "get_leftover_bundles"}
+    offenders = [
+        f"{path.relative_to(root)}:{node.lineno}"
+        for path in sorted(root.rglob("*.py"))
+        if str(path.relative_to(root)) not in display
+        and not str(path.relative_to(root)).startswith((".venv", "tests"))
+        for node in ast.walk(ast.parse(path.read_text()))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in names
+        and not any(k.arg == "fresh" for k in node.keywords)
+    ]
+    assert not offenders, offenders
 
 
 def test_the_authorization_path_has_no_cached_read_left() -> None:

@@ -128,7 +128,8 @@ async def use_enrollment_quota(
     """
     # Retrieve the leftover bundles associated with the enrollment
     if leftover_bundles is None:
-        leftover_bundles = await enrollment.get_leftover_bundles()
+        # A spend starts from the database, never the cache.
+        leftover_bundles = await enrollment.get_leftover_bundles(fresh=True)
 
     # Find the first bundle matching the specified asset
     matching_bundle_index = None
