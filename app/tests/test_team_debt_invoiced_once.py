@@ -1135,3 +1135,59 @@ async def test_row_lists_are_compact_and_aligned(tenant_id: str) -> None:
     assert isinstance(coins, list)  # parallel list, no per-row dict
     assert len(ids) == len(coins) == 2
     assert sorted(Decimal(c) for c in coins) == [Decimal("1.5"), Decimal(3)]
+
+
+# --- The log line is the independent signal; the row-list estimate is generous ---
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sentry", ["raises", "queues_and_drops"])
+async def test_the_log_line_is_written_even_when_sentry_delivery_fails(
+    tenant_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    sentry: str,
+) -> None:
+    # "raises": the capture fails at once (the alert is retried, nothing tagged).
+    # "queues_and_drops": the capture is accepted and the background delivery
+    # fails later, which nothing in the process can see.
+    import sentry_sdk
+
+    rows = await _crash_with_rows(tenant_id, monkeypatch, ["3", "1"])
+    await rows[0].set({"meta_data": {"settled_debt": "1"}})  # 2 of 3 still owed
+    queued: list[str] = []
+
+    def capture(message: str, *_args: object, **_kwargs: object) -> None:
+        if sentry == "raises":
+            raise ConnectionError("transport down")
+        queued.append(message)  # accepted; delivery fails in a background thread
+
+    monkeypatch.setattr(sentry_sdk, "capture_message", capture)
+
+    await _run(tenant_id, REFERENCE)
+
+    warnings = _not_owed_warnings(caplog)
+    assert len(warnings) == 1  # written synchronously, before the capture
+    assert (warnings[0]["over_debt"], warnings[0]["rows"]) == ("1", "0")
+    tagged = (await Enrollment.get_by_uid(rows[0].uid)).invoice_id is not None
+    assert tagged == (sentry == "queues_and_drops")
+
+
+def test_the_row_list_estimate_is_an_upper_bound_of_the_real_size() -> None:
+    import bson
+
+    from apps.billing import invoice_services
+
+    # The review's measurement: 150,943 UUID-length ids with one-character
+    # coins were 9,287,254 bytes of BSON against a plain estimate of 7,999,979.
+    covered = [(str(uuid4()), "1") for _ in range(150_943)]
+    real = len(
+        bson.encode({"ids": [i for i, _ in covered], "coins": [c for _, c in covered]})
+    )
+
+    estimate = invoice_services._estimated_bytes(covered)
+
+    assert estimate >= real
+    with pytest.raises(invoice_services.RowListTooLarge):
+        invoice_services._row_lists(covered)
+    assert invoice_services._row_lists(covered[:100_000])

@@ -21,7 +21,10 @@ Three checks (all counts and coin upper bounds): issued personal invoices that
 repeat team debt; real-team debt inside an open personal invoice (tagged or
 not); and old untagged open invoices that merge a user's own-workspace debt
 with another user's debt in that workspace, whoever owns the invoice (run this
-one before deploying). It also prints the most rows any invoice has tagged.
+one before deploying). It also prints the sizes the row lists depend on: the
+most rows any invoice has tagged, the largest open invoice and the largest scope
+of uninvoiced debt (also per tenant, tenant hashed), and `row_list_check`: STOP
+at 10,000 rows or more.
 
 Output holds counts and totals only. User ids appear nowhere; ``--show-hashes``
 adds a short salted hash per candidate for cross-checking.
@@ -189,20 +192,87 @@ def _untagged_merged_own_workspace_invoices(
     ]
 
 
-def _max_tagged_rows_per_invoice(db: Any, scope: dict[str, Any]) -> int:
-    """
-    The most debt rows any invoice has tagged: sizes the row lists that new
-    invoices store (the limit is MAX_ROW_LIST_BYTES, the order of 100,000 rows).
-    """
+ROW_LIST_STOP_AT = 10_000  # production must be far below the ~100,000-row cutoff
+
+
+def _tagged_rows_per_invoice(db: Any, scope: dict[str, Any]) -> dict[str, int]:
     per_invoice: dict[str, int] = defaultdict(int)
     for row in db["enrollment"].find(
         {**scope, "invoice_id": {"$nin": [None, ""]}}, {"invoice_id": 1}
     ):
         per_invoice[row["invoice_id"]] += 1
-    return max(per_invoice.values(), default=0)
+    return per_invoice
 
 
-def count_double_billed(db: Any, tenant_id: str | None = None) -> dict[str, Any]:
+def _row_counts(
+    db: Any,
+    scope: dict[str, Any],
+    invoices: list[dict],
+    tagged: dict[str, int],
+    salt: str,
+) -> dict[str, Any]:
+    """
+    How many rows a single invoice or scope needs: the sizes the row lists
+    depend on. The largest open invoice, and the largest scope of debt not on
+    any invoice yet (the rows its next invoice would list), overall and per
+    tenant. Tenant ids are hashed; scopes are not named.
+    """
+    open_rows: dict[str, int] = defaultdict(int)  # tenant -> max
+    for invoice in invoices:
+        if invoice.get("status") != "pending":
+            continue
+        listed = (invoice.get("meta_data") or {}).get("enrollment_ids") or []
+        rows = max(len(listed), tagged.get(invoice.get("uid"), 0))
+        tenant = invoice["tenant_id"]
+        open_rows[tenant] = max(open_rows[tenant], rows)
+
+    per_scope: dict[tuple[str, str, str], int] = defaultdict(int)
+    for enrollment in db["enrollment"].find({
+        **scope,
+        "acquisition_type": "borrowed",
+        "paid_at": {"$in": [None, False]},
+        "invoice_id": {"$in": [None, ""]},
+        "bundles.asset": "coin",
+    }):
+        kind, name = (
+            ("workspace", enrollment["workspace_id"])
+            if _is_team(enrollment)
+            else ("user", enrollment["user_id"])
+        )
+        per_scope[enrollment["tenant_id"], kind, name] += 1
+    scope_rows: dict[str, int] = defaultdict(int)  # tenant -> max
+    for (tenant, _kind, _name), rows in per_scope.items():
+        scope_rows[tenant] = max(scope_rows[tenant], rows)
+
+    def digest(tenant: str) -> str:
+        return hashlib.sha256(f"{salt}{tenant}".encode()).hexdigest()[:8]
+
+    tenants = sorted(set(open_rows) | set(scope_rows))
+    biggest_invoice = max(open_rows.values(), default=0)
+    biggest_scope = max(scope_rows.values(), default=0)
+    worst = max(biggest_invoice, biggest_scope, max(tagged.values(), default=0))
+    return {
+        "max_open_invoice_rows": biggest_invoice,
+        "max_uninvoiced_rows_per_scope": biggest_scope,
+        "row_list_check": (
+            f"ok: below {ROW_LIST_STOP_AT} rows"
+            if worst < ROW_LIST_STOP_AT
+            else f"STOP: {worst} rows, at or above {ROW_LIST_STOP_AT}; do not deploy"
+        ),
+        "row_counts_by_tenant": [
+            {
+                "tenant": digest(tenant),
+                "max_open_invoice_rows": open_rows.get(tenant, 0),
+                "max_uninvoiced_rows_per_scope": scope_rows.get(tenant, 0),
+            }
+            for tenant in tenants
+        ],
+    }
+
+
+def count_double_billed(
+    db: Any, tenant_id: str | None = None, salt: str = ""
+) -> dict[str, Any]:
     scope: dict[str, Any] = {"is_deleted": False}
     if tenant_id:
         scope["tenant_id"] = tenant_id
@@ -275,6 +345,7 @@ def count_double_billed(db: Any, tenant_id: str | None = None) -> dict[str, Any]
 
     own = _team_debt_in_open_personal_invoices(db, scope, invoices)
     merged = _untagged_merged_own_workspace_invoices(db, scope, invoices)
+    tagged_rows = _tagged_rows_per_invoice(db, scope)
 
     paid = [c for c in candidates if c["status"] == "paid"]
     return {
@@ -295,7 +366,8 @@ def count_double_billed(db: Any, tenant_id: str | None = None) -> dict[str, Any]
         "team_debt_coins_upper_bound": sum(
             (o["coins_upper_bound"] for o in own), Decimal(0)
         ),
-        "max_tagged_rows_per_invoice": _max_tagged_rows_per_invoice(db, scope),
+        "max_tagged_rows_per_invoice": max(tagged_rows.values(), default=0),
+        **_row_counts(db, scope, invoices, tagged_rows, salt),
         "untagged_merged_own_workspace_invoices": len(merged),
         "untagged_merged_own_workspace_users": len({
             (m["tenant_id"], m["user_id"]) for m in merged
@@ -320,12 +392,12 @@ def main() -> int:
     from pymongo import MongoClient
 
     client = MongoClient(args.mongo_uri, readPreference="secondaryPreferred")
-    result = count_double_billed(client[args.database], args.tenant_id)
+    salt = os.urandom(8).hex()  # per run: hashes cannot be linked across runs
+    result = count_double_billed(client[args.database], args.tenant_id, salt)
     candidates = result.pop("_candidates")
     for key, value in result.items():
         print(f"{key}: {value}")
     if args.show_hashes:
-        salt = os.urandom(8).hex()
         hashes = sorted(
             hashlib.sha256(f"{salt}{c['user_id']}".encode()).hexdigest()[:8]
             for c in candidates

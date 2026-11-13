@@ -23,7 +23,8 @@ DEFAULT_COIN_UNIT_PRICE_IRR: Final = Decimal("1000")
 DEFAULT_INVOICE_DUE_DAYS: Final = 10
 logger = logging.getLogger(__name__)
 # The row lists live inside the invoice document (16 MiB in MongoDB). A scope
-# whose lists would be larger is not invoiced in that run (see RowListTooLarge).
+# whose lists would be larger (conservative estimate) is not invoiced in that run
+# (see RowListTooLarge). Keep it well below 16 MiB: raise it only after measuring.
 MAX_ROW_LIST_BYTES: int = 8_000_000
 
 
@@ -470,14 +471,27 @@ async def _bill_debt(
     await _bill_debt_by_ids(enrollment_ids, invoice_id, due_date)
 
 
+# The estimate is multiplied by this so it is an upper bound of the real BSON
+# size: the review measured 150,943 one-character-coin rows at 9,287,254 bytes
+# against a plain estimate of 7,999,979 (+16%); 1.25 leaves a margin on top.
+ROW_LIST_SAFETY_FACTOR: float = 1.25
+
+
+def _estimated_bytes(covered: list[tuple[str, str]]) -> int:
+    """A conservative upper bound of the BSON size of the two row lists."""
+    plain = sum(len(uid) + len(coins) + 16 for uid, coins in covered)
+    return int(plain * ROW_LIST_SAFETY_FACTOR)
+
+
 def _row_lists(covered: list[tuple[str, str]]) -> dict:
     """
     The compact row lists stored with a new invoice: ids and coins as two
-    parallel lists (no per-row dicts). Above ``MAX_ROW_LIST_BYTES`` it raises
-    ``RowListTooLarge``: the scope is not invoiced in this run, because an
-    invoice without its list could not be completed safely after a stop.
+    parallel lists (no per-row dicts). Above ``MAX_ROW_LIST_BYTES`` (by the
+    conservative estimate) it raises ``RowListTooLarge``: the scope is not
+    invoiced in this run, because an invoice without its list could not be
+    completed safely after a stop. Operator rescue: see the PR description.
     """
-    size = sum(len(uid) + len(coins) + 16 for uid, coins in covered)
+    size = _estimated_bytes(covered)
     if size > MAX_ROW_LIST_BYTES:
         raise RowListTooLarge(len(covered), size)
     return {

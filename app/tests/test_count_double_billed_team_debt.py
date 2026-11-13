@@ -191,3 +191,45 @@ def test_reports_the_most_rows_any_invoice_has_to_size_the_row_lists() -> None:
     result = count_double_billed(db)
 
     assert result["max_tagged_rows_per_invoice"] == 3
+
+
+def test_reports_row_counts_of_the_largest_open_invoice_and_uninvoiced_scope() -> None:
+    db = mongomock.MongoClient()["saas"]
+    open_invoice = _invoice("a", None, "3", "pending")
+    open_invoice["uid"] = "open-1"
+    open_invoice["meta_data"] = {"enrollment_ids": ["r1", "r2", "r3"]}
+    paid_invoice = _invoice("b", None, "9", "paid")
+    paid_invoice["uid"] = "paid-1"
+    db["invoice"].insert_many([open_invoice, paid_invoice])
+    rows = [_enrollment("a", None, "1") for _ in range(3)]  # tagged below
+    for row in rows:
+        row["invoice_id"] = "open-1"
+    team_rows = [_enrollment(f"m{i}", "team-1", "1") for i in range(5)]  # uninvoiced
+    personal_rows = [_enrollment("p", None, "1") for _ in range(2)]  # uninvoiced
+    own_workspace = [_enrollment("o", "o", "1")]  # personal: joins its user's scope
+    db["enrollment"].insert_many(rows + team_rows + personal_rows + own_workspace)
+
+    result = count_double_billed(db)
+
+    assert result["max_open_invoice_rows"] == 3  # the paid invoice is not open
+    assert result["max_uninvoiced_rows_per_scope"] == 5  # the team scope
+    assert result["row_list_check"].startswith("ok")
+    by_tenant = result["row_counts_by_tenant"]
+    assert len(by_tenant) == 1 and set(by_tenant[0]) == {
+        "tenant",
+        "max_open_invoice_rows",
+        "max_uninvoiced_rows_per_scope",
+    }
+    assert by_tenant[0]["tenant"] != "t"  # hashed, never the raw id
+    result.pop("_candidates")
+    assert "'t'" not in str(result)
+
+
+def test_the_row_list_check_says_stop_at_ten_thousand_rows() -> None:
+    db = mongomock.MongoClient()["saas"]
+    db["enrollment"].insert_many([_enrollment("u", None, "1") for _ in range(10_000)])
+
+    result = count_double_billed(db)
+
+    assert result["max_uninvoiced_rows_per_scope"] == 10_000
+    assert result["row_list_check"].startswith("STOP")
