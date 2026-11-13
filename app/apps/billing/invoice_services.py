@@ -191,6 +191,7 @@ async def _issue_for_scope(
     unbilled = [
         (enrollment, debt)
         for enrollment, debt in await debt_by_enrollment(
+            fresh=True,
             tenant_id=scope.tenant_id,
             user_id=None if scope.workspace_id else scope.user_id,
             workspace_id=scope.workspace_id,

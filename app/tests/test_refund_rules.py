@@ -713,10 +713,9 @@ async def test_a_redis_error_on_the_reversal_write_is_not_swallowed(
 
     response = await authenticated_client.post(f"/usages/{usage.uid}/cancel")
 
-    assert response.status_code in {200, 503}
-    if response.status_code == 503:  # retryable: the retry finishes the job
-        response = await authenticated_client.post(f"/usages/{usage.uid}/cancel")
-        assert response.status_code == 200
+    # The single Redis error hits the write-through (swallowed there); the
+    # cancel then clears the entries itself, so the request succeeds.
+    assert response.status_code == 200
     applied = await settle_borrowed_debt(
         tenant_id=tenant, user_id=USER, asset="coin", amount=Decimal(2)
     )
@@ -741,6 +740,8 @@ async def test_a_cancel_fails_retryably_when_the_cache_cannot_be_cleared(
         m.setattr(leftover_cache, "invalidate", down)
         before = await authenticated_client.post(f"/usages/{usage.uid}/cancel")
     assert before.status_code == 503
+    assert before.headers["retry-after"] == "5"  # the client is told when to retry
+    assert before.json()["error_code"] == "cache_unavailable"
     assert await Usage.find_one({"idempotency_key": f"cancel:{usage.uid}"}) is None
 
     with monkeypatch.context() as m:  # written, then Redis breaks completely
@@ -929,3 +930,128 @@ async def test_a_deleted_pack_with_no_other_pack_warns(
     assert old.uid in (meta.get("refund_no_active_pack") or [])
     assert any("no_active_pack" in r.getMessage() for r in caplog.records)
     await old.set({"is_deleted": False})
+
+
+# ------------------------------------------- seventh review: replay and window
+
+
+async def _spend_direct(tenant_id: str, amount: str, key: int) -> Usage:
+    from apps.usage.services import record_usage
+
+    return await record_usage(
+        tenant_id=tenant_id,
+        user_id=USER,
+        asset="coin",
+        amount=Decimal(amount),
+        borrow=False,
+        idempotency_key=uid(key),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_replayed_cancel_never_writes_a_balance_to_the_cache(
+    authenticated_client: httpx.AsyncClient, tenant: str, leftover_redis: object
+) -> None:
+    """
+    Pack 10, charge 4, cancel (10), spend 7 (3). The cache entry ages out; the
+    same cancel is sent again. It must not put the old 10 back into Redis.
+    """
+    from apps.enrollment import leftover_cache
+
+    pack = await _pack(tenant, "10", expire_at=datetime.now() + timedelta(days=5))
+    charge = await _charge(tenant, "4", 96001)
+    first = await authenticated_client.post(f"/usages/{charge.uid}/cancel")
+    assert first.status_code == 200
+    await _spend_direct(tenant, "7", 96002)
+    assert await _left_db(pack.uid) == Decimal(3)
+    await leftover_redis.delete(leftover_cache.KEY_PREFIX + pack.uid)  # expiry
+
+    replay = await authenticated_client.post(f"/usages/{charge.uid}/cancel")
+
+    assert replay.status_code == 200
+    assert await _leftover(pack) == Decimal(3)  # the cache shows the DB value
+    with pytest.raises(Exception) as refused:  # 8 > 3 left: must be refused
+        await _spend_direct(tenant, "8", 96003)
+    assert getattr(refused.value, "status_code", None) == 402
+    assert await _left_db(pack.uid) == Decimal(3)
+
+
+@pytest.mark.asyncio
+async def test_a_spend_inside_the_cache_window_cannot_lose_a_refund(
+    authenticated_client: httpx.AsyncClient,
+    tenant: str,
+    leftover_redis: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A reader refills Redis with the old balance right after the clear, the
+    cache update after the DB write fails, the process dies, a spend arrives
+    before the retry. The spend must be computed from the database (10, not
+    the stale 6): pack 10 - 3 = 7 after the retry.
+    """
+    from apps.enrollment import leftover_cache
+
+    pack = await _pack(tenant, "10", expire_at=datetime.now() + timedelta(days=5))
+    charge = await _charge(tenant, "4", 96011)
+    assert await _leftover(pack) == Decimal(6)  # cache warm with the old value
+    real_invalidate, real_set = leftover_cache.invalidate, leftover_cache.set_many
+    state = {"armed": True, "fail_set": False}
+
+    async def invalidate(ids: list[str]) -> bool:
+        ok = await real_invalidate(ids)
+        if state["armed"]:
+            # A balance read that saw MongoDB before the reversal refills Redis.
+            await Enrollment.get_leftover_bundles_map([
+                await Enrollment.find_one({"uid": pack.uid})
+            ])
+            state["fail_set"] = True
+        return ok
+
+    async def set_many(entries: dict) -> bool:
+        return False if state["fail_set"] else await real_set(entries)
+
+    original_save = Usage.save
+
+    async def die_after_save(self: Usage, *args: object, **kwargs: object) -> object:
+        result = await original_save(self, *args, **kwargs)
+        if self.idempotency_key == f"cancel:{charge.uid}" and state["armed"]:
+            state["armed"] = False
+            raise RuntimeError("the process died after the reversal was saved")
+        return result
+
+    with monkeypatch.context() as m:
+        m.setattr(leftover_cache, "invalidate", invalidate)
+        m.setattr(leftover_cache, "set_many", set_many)
+        m.setattr(Usage, "save", die_after_save)
+        with pytest.raises(RuntimeError):
+            await authenticated_client.post(f"/usages/{charge.uid}/cancel")
+    state["fail_set"] = False
+
+    await _spend_direct(tenant, "3", 96012)  # inside the window
+    retry = await authenticated_client.post(f"/usages/{charge.uid}/cancel")
+
+    assert retry.status_code == 200
+    assert await _left_db(pack.uid) == Decimal(7)  # refund kept, spend counted
+    assert await _leftover(pack) == Decimal(7)
+
+
+@pytest.mark.asyncio
+async def test_a_settlement_reads_the_debt_from_the_database(
+    tenant: str, leftover_redis: object
+) -> None:
+    """A stale cached leftover must not shape how a payment is applied."""
+    from apps.billing.settlement import settle_borrowed_debt
+    from apps.enrollment import leftover_cache
+
+    usage = await _charge(tenant, "2", 96021)  # all on credit
+    entry = await Enrollment.find_one({"uid": usage.consumptions[0].enrollment_id})
+    # The cache says the entry is untouched; the database has the true state.
+    await leftover_cache.set_many({
+        entry.uid: (9_999_999_999_999, [Bundle(asset="coin", quota=Decimal(2))])
+    })
+
+    applied = await settle_borrowed_debt(
+        tenant_id=tenant, user_id=USER, asset="coin", amount=Decimal(5)
+    )
+
+    assert applied == Decimal(2)  # the true debt, not the 0 the stale cache shows
