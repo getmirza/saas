@@ -29,6 +29,13 @@ USER = uid(95001)
 
 
 async def _clean(tenant_id: str) -> None:
+    from apps.billing.invoice_models import CreditNote
+
+    for note in await CreditNote.find({
+        "tenant_id": tenant_id,
+        "user_id": USER,
+    }).to_list():
+        await note.delete()
     for usage in await Usage.find({"tenant_id": tenant_id, "user_id": USER}).to_list():
         await usage.delete()
     for item in await Enrollment.find({
@@ -221,14 +228,14 @@ async def _settle(tenant: str, amount: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_cancel_of_a_paid_credit_charge_does_not_make_its_coins_free(
+async def test_cancel_of_a_paid_credit_charge_goes_to_the_wallet_not_the_old_entry(
     authenticated_client: httpx.AsyncClient, tenant: str
 ) -> None:
     """
-    The user already paid the debt. The coins are not put back on the entry.
+    The user already paid the debt. Owner rule 2: the coins go to the wallet.
 
-    Put back, they could be spent again with no new debt while the entry is
-    still open. The reversal names the paid amount so it can be returned.
+    They are not put back on the paid credit entry: put back, they could be
+    spent again with no new debt while the entry is still open.
     """
     usage = await _charge(tenant, "4.5", 95108)
     await _settle(tenant, "4.5")
@@ -238,12 +245,15 @@ async def test_cancel_of_a_paid_credit_charge_does_not_make_its_coins_free(
     again = await _charge(tenant, "4.5", 95109)
 
     entry = usage.consumptions[0].enrollment_id
-    unpaid = reversal["meta_data"]["refund_not_given_back"]
-    assert {k: (Decimal(v["amount"]), v["reason"]) for k, v in unpaid.items()} == {
-        entry: (Decimal("4.5"), "paid")
-    }
+    kept = reversal["meta_data"]["refund_not_given_back"][entry]
+    assert (Decimal(kept["amount"]), kept["reason"], kept["given_as"]) == (
+        Decimal("4.5"),
+        "paid",
+        "wallet",
+    )
     assert entry not in {c.enrollment_id for c in again.consumptions}
-    assert (await _snapshot(tenant))[1] == Decimal("4.5")
+    assert again.consumptions[0].enrollment_id == kept["wallet_entry_id"]
+    assert (await _snapshot(tenant))[1] == Decimal(0)  # spent from the wallet
 
 
 @pytest.mark.asyncio
@@ -257,15 +267,14 @@ async def test_cancel_of_a_partly_paid_credit_charge_clears_the_rest(
     reversal = await _cancel(authenticated_client, usage)
 
     entry = usage.consumptions[0].enrollment_id
-    unpaid = reversal["meta_data"]["refund_not_given_back"]
-    assert {k: (Decimal(v["amount"]), v["reason"]) for k, v in unpaid.items()} == {
-        entry: (Decimal(1), "paid")
-    }
+    kept = reversal["meta_data"]["refund_not_given_back"][entry]
+    assert (Decimal(kept["amount"]), kept["reason"]) == (Decimal(1), "paid")
     assert (await _snapshot(tenant))[1] == Decimal(0)
-    # Spending again on the same coins is a new debt, never a free one.
+    # The paid coin is in the wallet; the rest of a new charge is a new debt,
+    # never a free draw on the closed entry.
     again = await _charge(tenant, "3.5", 95111)
     assert again.amount == Decimal("3.5")
-    assert (await _snapshot(tenant))[1] == Decimal("3.5")
+    assert (await _snapshot(tenant))[1] == Decimal("2.5")
 
 
 @pytest.mark.asyncio
@@ -310,10 +319,10 @@ async def test_cancel_returns_coins_to_the_pack_even_after_it_expired(
     authenticated_client: httpx.AsyncClient, tenant: str
 ) -> None:
     """
-    Coins go back to the pack they came from. An expired pack stays unusable.
+    With no active pack to take them (owner rule 3), the coins go back to the
+    pack they came from. An expired pack stays unusable.
 
-    The reversal records them (so the refund is visible and auditable); they
-    are not moved to another pack.
+    The reversal records them, so the refund is visible and auditable.
     """
     pack = await _pack(tenant, "2", expire_at=datetime.now() + timedelta(hours=1))
     usage = await _charge(tenant, "2", 95107)
@@ -444,8 +453,8 @@ async def test_a_refund_of_an_invoiced_charge_keeps_debt_and_invoice_equal(
     Review P1-D: the charge is already on a pending invoice.
 
     Lowering the debt alone would leave the invoice asking for coins no longer
-    owed. Until the owner chooses (credit note or lower invoice), the refund
-    changes neither and records the amount as kept, with the invoice.
+    owed. Owner rule 1: the refund changes neither the invoice nor the debt;
+    a credit note lowers the next invoice.
     """
     from apps.billing.invoice_services import issue_monthly_invoices
 
@@ -457,7 +466,12 @@ async def test_a_refund_of_an_invoiced_charge_keeps_debt_and_invoice_equal(
     reversal = await _cancel(authenticated_client, usage)
 
     kept = reversal["meta_data"]["refund_not_given_back"][entry.uid]
-    assert kept == {"amount": "4.5", "reason": "invoiced", "invoice_id": invoice.uid}
+    assert kept["given_as"] == "credit_note"  # owner rule 1, see test_refund_rules
+    assert (kept["amount"], kept["reason"], kept["invoice_id"]) == (
+        "4.5",
+        "invoiced",
+        invoice.uid,
+    )
     entry, invoice = await _invoice_of(usage)
     assert invoice.coin_amount == (await _snapshot(tenant))[1] == Decimal("4.5")
 

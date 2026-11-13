@@ -11,19 +11,28 @@ Rules (Trello card 58, saas PR #11):
   the user already paid (``settled_debt``) is not on the entry to give back
   (debt cannot go below 0); it is money paid, returned as "paid" for the
   owner to refund or credit.
-- A credit entry already on an invoice keeps its debt: lowering the debt would
-  leave the invoice asking for more than is owed. Whether such a refund lowers
-  the invoice or becomes a credit note is an owner decision; until then it is
-  only recorded.
+- A credit entry already on an invoice keeps its debt and its invoice (owner
+  decision, Trello card 58): the refund becomes a credit note that lowers the
+  user's NEXT invoice, once (``apps.billing.invoice_services``).
+- The part of a credit charge the user already paid goes to the user's wallet
+  as available coins (a gifted pack, no money moves).
+- A refund on an expired pack goes to the user's active pack for the asset
+  (the one expiring soonest); with none, to the original pack, with a warning.
 - A refunded credit entry is closed, so its coins can never be drawn again.
-Whatever is not given back is returned with its reason, for the reversal to
-record.
+What is not restored on the entry is returned with its reason, for the reversal
+to record and for the caller to hand to the credit note or the wallet.
 """
 
+import logging
+from datetime import datetime, timedelta
 from decimal import Decimal
+
+from pymongo.errors import DuplicateKeyError
 
 from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import AcquisitionType, Bundle
+from apps.enrollment.variant_matching import enrollment_matches_consumption
+from utils import tracing
 
 PAID = "paid"
 INVOICED = "invoiced"
@@ -95,3 +104,133 @@ async def close_credit_entry(enrollment: Enrollment) -> None:
     """
     if _is_credit(enrollment) and enrollment.status == "active":
         await enrollment.set({"status": "inactive"})
+
+
+def is_expired(enrollment: Enrollment, now: datetime) -> bool:
+    """A pack (not a credit entry) whose end date has passed."""
+    return (
+        not _is_credit(enrollment)
+        and enrollment.expire_at is not None
+        and enrollment.expire_at <= now
+    )
+
+
+def add_to_pack(
+    leftover: list[Bundle], enrollment: Enrollment, asset: str, amount: Decimal
+) -> list[Bundle]:
+    """
+    Add ``amount`` to a pack that did not give those coins.
+
+    Not capped at what the pack was granted: the coins were spent elsewhere
+    (an expired pack), so this pack gains them.
+    """
+    leftover = [bundle.model_copy() for bundle in leftover]
+    for bundle in leftover:
+        if bundle.asset == asset:
+            bundle.quota += amount
+            return leftover
+    shape = next(
+        (b for b in enrollment.bundles if b.asset == asset),
+        Bundle(asset=asset, quota=0),
+    )
+    return [*leftover, shape.model_copy(update={"quota": amount})]
+
+
+async def find_active_pack(
+    *,
+    tenant_id: str,
+    user_id: str,
+    workspace_id: str | None,
+    asset: str,
+    variant: str | None,
+    exclude: set[str] = frozenset(),
+) -> Enrollment | None:
+    """
+    The user's pack to credit instead of an expired one: the active pack for
+    the asset that expires soonest (a pack that never expires comes last).
+    """
+    scopes: list[dict[str, str]] = [{"user_id": user_id}]
+    if workspace_id:
+        scopes.append({"workspace_id": workspace_id})
+    found: dict[str, Enrollment] = {}
+    for scope in scopes:
+        query = Enrollment.get_active_enrollments_base_query(
+            tenant_id=tenant_id, asset=asset, **scope
+        )
+        query["acquisition_type"] = {"$in": list(AcquisitionType.normal_types())}
+        for pack in await Enrollment.find(query).to_list():
+            found[pack.uid] = pack
+    candidates = [
+        pack
+        for pack in found.values()
+        if pack.uid not in exclude
+        and not (pack.meta_data and pack.meta_data.get("settlement_only"))
+        and enrollment_matches_consumption(pack.variant, variant)
+    ]
+    return min(
+        candidates,
+        key=lambda p: (p.expire_at is None, p.expire_at or datetime.max, p.created_at),
+        default=None,
+    )
+
+
+def refund_logger() -> logging.Logger:
+    """
+    The refund logger, looked up when used.
+
+    The app's logging setup (dictConfig without ``disable_existing_loggers``)
+    switches off every logger created at import time, so a module-level logger
+    here would never print in production.
+    """
+    return logging.getLogger(__name__)
+
+
+def warn_no_active_pack(*, usage_id: str, entry_id: str, amount: Decimal) -> None:
+    """Structured warning: an expired pack is credited because nothing else is."""
+    trace_id = tracing.get_trace_id() or tracing.new_trace_id()
+    refund_logger().warning(
+        "usage.cancel_no_active_pack trace_id=%s usage=%s entry=%s amount=%s",
+        trace_id,
+        usage_id,
+        entry_id,
+        amount,
+    )
+
+
+async def grant_wallet_coins(
+    *,
+    tenant_id: str,
+    user_id: str,
+    workspace_id: str | None,
+    asset: str,
+    amount: Decimal,
+    variant: str | None,
+    key: str,
+    meta_data: dict | None = None,
+) -> Enrollment:
+    """
+    Give coins back as available coins: a new gifted pack, once per ``key``.
+
+    No money moves and no payment side effect runs (the pack is saved, not
+    created through the enrollment route), so the coins are plain balance.
+    """
+    pack = Enrollment(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        workspace_id=workspace_id,
+        status="active",
+        acquisition_type=AcquisitionType.gifted,
+        price=Decimal(0),
+        start_at=datetime.now() - timedelta(seconds=1),
+        bundles=[Bundle(asset=asset, quota=amount)],
+        variant=variant,
+        idempotency_key=key,
+        meta_data={**(meta_data or {}), "wallet_refund": True},
+    )
+    try:
+        return await pack.save()
+    except DuplicateKeyError:
+        existing = await Enrollment.get_by_idempotency_key(tenant_id, key)
+        if existing is None:
+            raise
+        return existing
