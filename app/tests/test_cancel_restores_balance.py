@@ -265,6 +265,32 @@ async def test_cancel_of_a_partly_paid_credit_charge_clears_the_rest(
 
 
 @pytest.mark.asyncio
+async def test_cancel_on_a_pack_bought_while_in_debt_gives_the_coins_back(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    """
+    A pack bought while in debt pays the debt first and keeps the rest.
+
+    It stores ``settled_debt`` too, but that is the debt it paid off, not a
+    payment on the pack: a cancel on it gives everything back.
+    """
+    from apps.billing.enrollment_side_effects import apply_enrollment_side_effects
+
+    await _charge(tenant, "4", 95113)
+    pack = await _pack(tenant, "10", AcquisitionType.purchased)
+    pack.price = Decimal(10)
+    await apply_enrollment_side_effects(pack, tenant_id=tenant)
+    assert (pack.meta_data or {}).get("settled_debt") == "4"
+    assert await _snapshot(tenant) == (Decimal(6), Decimal(0), Decimal(106))
+    usage = await _charge(tenant, "3", 95114)
+
+    reversal = await _cancel(authenticated_client, usage)
+
+    assert "refund_not_given_back" not in (reversal["meta_data"] or {})
+    assert await _snapshot(tenant) == (Decimal(6), Decimal(0), Decimal(106))
+
+
+@pytest.mark.asyncio
 async def test_a_full_refund_leaves_the_reversal_metadata_unchanged(
     authenticated_client: httpx.AsyncClient, tenant: str
 ) -> None:

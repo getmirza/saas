@@ -11,7 +11,7 @@ from usso import UserData
 
 from apps.config.models import Configuration
 from apps.enrollment.models import Enrollment
-from apps.enrollment.schemas import Bundle
+from apps.enrollment.schemas import AcquisitionType, Bundle
 from utils.access import own_ids, require_own_or_scope, require_scope
 from utils.not_found import NotFoundIs404Mixin
 
@@ -37,14 +37,21 @@ def give_back(
     shaped like the granted one; otherwise the reversal is saved but the
     balance and the debt do not change.
 
-    The leftover never grows past what was granted minus what the user already
-    paid of it (``settled_debt`` on a credit entry). Coins already paid are not
+    The leftover never grows past what was granted, minus, on a credit entry,
+    what the user already paid of it (``settled_debt``). Coins already paid are not
     put back on the entry, where they could be spent again without a new debt;
     they are returned as the second value, for the caller to record.
     """
     leftover = [bundle.model_copy() for bundle in leftover]
     granted = sum((b.quota for b in enrollment.bundles if b.asset == asset), Decimal(0))
-    settled = Decimal(str((enrollment.meta_data or {}).get("settled_debt", "0")))
+    # On a credit entry ``settled_debt`` is what the user paid of it. A pack
+    # bought while in debt also stores ``settled_debt`` (the debt it paid off),
+    # but its bundles already hold only the rest, so it is not subtracted.
+    settled = (
+        Decimal(str((enrollment.meta_data or {}).get("settled_debt", "0")))
+        if enrollment.acquisition_type == AcquisitionType.borrowed
+        else Decimal(0)
+    )
     current = sum((b.quota for b in leftover if b.asset == asset), Decimal(0))
     given = min(amount, max(Decimal(0), granted - settled - current))
     if given > 0:
