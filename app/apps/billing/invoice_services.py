@@ -66,18 +66,23 @@ async def _debt_scopes(tenant_id: str | None) -> list[_DebtScope]:
         query["tenant_id"] = tenant_id
 
     enrollments = await Enrollment.find(query).sort([("created_at", 1)]).to_list()
-    scopes: dict[tuple[str, str], _DebtScope] = {}
+    scopes: dict[tuple[str, str, str], _DebtScope] = {}
     for enrollment in enrollments:
+        # An empty workspace id is personal, the same as none. The key names
+        # the kind, so a workspace id equal to a user id (the personal
+        # workspace) is not mistaken for that user's personal scope.
+        workspace_id = enrollment.workspace_id or None
         scope_key = (
-            enrollment.tenant_id,
-            enrollment.workspace_id or enrollment.user_id,
+            (enrollment.tenant_id, "workspace", workspace_id)
+            if workspace_id
+            else (enrollment.tenant_id, "user", enrollment.user_id)
         )
         scopes.setdefault(
             scope_key,
             _DebtScope(
                 tenant_id=enrollment.tenant_id,
                 user_id=enrollment.user_id,
-                workspace_id=enrollment.workspace_id,
+                workspace_id=workspace_id,
             ),
         )
     return list(scopes.values())
@@ -87,7 +92,8 @@ def _invoice_scope_query(scope: _DebtScope) -> dict[str, object]:
     return {
         "tenant_id": scope.tenant_id,
         "user_id": scope.user_id,
-        "workspace_id": scope.workspace_id,
+        # Invoices issued with an empty workspace id are personal ones too.
+        "workspace_id": scope.workspace_id or {"$in": [None, ""]},
         "asset": "coin",
         "is_deleted": False,
     }

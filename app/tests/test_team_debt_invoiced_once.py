@@ -181,3 +181,72 @@ async def test_an_invoice_already_issued_is_left_untouched(tenant_id: str) -> No
     }
     assert after == before
     assert after[team_invoice.uid][3] == InvoiceStatus.paid
+
+
+@pytest.mark.asyncio
+async def test_debt_with_an_empty_workspace_id_is_billed_as_personal(
+    tenant_id: str,
+) -> None:
+    user = f"user-{uuid4()}"
+    await _borrow(tenant_id, user, "1", workspace="")
+
+    result = await issue_monthly_invoices(
+        reference=REFERENCE, tenant_id=tenant_id, force=True
+    )
+
+    assert result["issued"] == 1
+    invoices = await _invoices(tenant_id)
+    assert _billed(invoices) == {None: Decimal(1)}
+    assert invoices[0].user_id == user
+
+
+@pytest.mark.asyncio
+async def test_personal_workspace_equal_to_user_id_is_not_dropped(
+    tenant_id: str,
+) -> None:
+    # billing_scope.py treats workspace_id == user_id as the personal workspace.
+    # Personal debt seen first must not hide it (they shared one scope key).
+    user = f"user-{uuid4()}"
+    await _borrow(tenant_id, user, "1")
+    await _borrow(tenant_id, user, "4", workspace=user)
+
+    await issue_monthly_invoices(reference=REFERENCE, tenant_id=tenant_id, force=True)
+    again = await issue_monthly_invoices(
+        reference=REFERENCE, tenant_id=tenant_id, force=True
+    )
+
+    assert again["issued"] == 0
+    invoices = await _invoices(tenant_id)
+    assert _billed(invoices) == {None: Decimal(1), user: Decimal(4)}
+
+
+@pytest.mark.asyncio
+async def test_personal_workspace_first_does_not_hide_personal_debt(
+    tenant_id: str,
+) -> None:
+    user = f"user-{uuid4()}"
+    await _borrow(tenant_id, user, "4", workspace=user)
+    await _borrow(tenant_id, user, "1")
+
+    await issue_monthly_invoices(reference=REFERENCE, tenant_id=tenant_id, force=True)
+
+    assert _billed(await _invoices(tenant_id)) == {None: Decimal(1), user: Decimal(4)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workspace", [None, ""])
+@pytest.mark.parametrize("amounts", [["1"], ["2.5", "1"], ["3", "0.5", "7"]])
+async def test_personal_only_debt_is_billed_in_full_as_before(
+    tenant_id: str, workspace: str | None, amounts: list[str]
+) -> None:
+    # Before the fix a personal-only member was billed all of the debt.
+    user = f"user-{uuid4()}"
+    for amount in amounts:
+        await _borrow(tenant_id, user, amount, workspace=workspace)
+
+    await issue_monthly_invoices(reference=REFERENCE, tenant_id=tenant_id, force=True)
+
+    invoices = await _invoices(tenant_id)
+    assert len(invoices) == 1
+    assert invoices[0].coin_amount == sum((Decimal(a) for a in amounts), Decimal(0))
+    assert invoices[0].irr_amount == invoices[0].coin_amount * 1000
