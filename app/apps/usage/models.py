@@ -8,7 +8,7 @@ from pymongo import ASCENDING, DESCENDING, IndexModel
 from apps.enrollment import leftover_cache
 from apps.enrollment.schemas import Bundle
 
-from .schemas import UsageSchema
+from .schemas import RefundRepairItemSchema, UsageSchema
 
 
 class Usage(UsageSchema, TenantUserEntity):
@@ -21,17 +21,16 @@ class Usage(UsageSchema, TenantUserEntity):
                 partialFilterExpression={"idempotency_key": {"$type": "string"}},
             ),
             # Serves the latest-usage-per-enrollment lookup.
-            IndexModel(
-                [("consumptions.enrollment_id", ASCENDING), ("created_at", DESCENDING)]
-            ),
-            IndexModel(
-                [
-                    ("tenant_id", ASCENDING),
-                    ("actor_type", ASCENDING),
-                    ("actor_id", ASCENDING),
-                    ("created_at", DESCENDING),
-                ]
-            ),
+            IndexModel([
+                ("consumptions.enrollment_id", ASCENDING),
+                ("created_at", DESCENDING),
+            ]),
+            IndexModel([
+                ("tenant_id", ASCENDING),
+                ("actor_type", ASCENDING),
+                ("actor_id", ASCENDING),
+                ("created_at", DESCENDING),
+            ]),
         ]
 
     @classmethod
@@ -39,13 +38,13 @@ class Usage(UsageSchema, TenantUserEntity):
         # Fetch the latest usage for the given enrollment_id,
         # sorted by the creation time in descending order
         usages = (
-            await cls.find({"consumptions.enrollment_id": enrollment_id})
+            await cls
+            .find({"consumptions.enrollment_id": enrollment_id})
             .sort([("created_at", DESCENDING)])
             .to_list(1)  # Limit to the first result
         )
         # Return the first usage if it exists, otherwise return None
         return usages[0] if usages else None
-
 
     @classmethod
     async def get_latest_leftovers(
@@ -99,3 +98,15 @@ def _plain(bundle: dict) -> dict:
     if hasattr(quota, "to_decimal"):
         quota = quota.to_decimal()
     return {**bundle, "quota": quota}
+
+
+class RefundRepairItem(RefundRepairItemSchema, TenantUserEntity):
+    class Settings:
+        indexes: ClassVar[list[IndexModel]] = [
+            *TenantUserEntity.Settings.indexes,
+            IndexModel(
+                [("tenant_id", ASCENDING), ("key", ASCENDING)],
+                unique=True,
+                name="refund_repair_item_key_unique",
+            ),
+        ]

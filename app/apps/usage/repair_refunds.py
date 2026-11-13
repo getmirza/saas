@@ -26,13 +26,23 @@ The repair follows the same rules as the cancel route
 The wallet pack uses the SAME key as the live cancel
 (``refund-paid:cancel:<charge>:<entry>``), so a refund the live cancel already
 made is recognised and never made twice; a smaller earlier wallet is topped up.
-Each item is re-checked under the usage lock of its scope and entry; a
-``clear_debt`` also needs the reversal to be the latest usage on the entry
+Each item has a persisted marker (``RefundRepairItem``, unique key
+``refund-repair:<reversal>:<entry>``) with a state:
+``planned`` -> ``closed`` (wallet granted, credit entry closed) -> ``corrected``
+(correction usage saved) -> ``done``; or ``unverified``. Once the marker exists
+EVERY decision comes from it, never from paid_at, leftovers or debt, which
+later payments change. ``run()`` sends every unfinished item to the right step
+again: each step is safe to repeat, an unverified item repeats them (closing
+the credit entry again, picking another pack if the first one expired: 3 tries,
+then the original pack) and is verified again. Verification checks where the
+product reads: the credit entry is closed, the wallet is complete, the coins
+sit on a pack that can be drawn from, and cache and database agree. The exit
+code is non-zero while any item is unverified or unfinished. A correction usage
+has the key ``refund-repair:<reversal>:<entry>`` (``:r1``, ``:r2`` for another
+pack, ``:fb`` for the original pack); the wallet key is the live cancel's.
+A ``clear_debt`` also needs the reversal to be the latest usage on the entry
 (otherwise a later usage already built on its leftover; repairing would rewrite
-history). The usage of a repair has the unique key
-``refund-repair:<reversal>:<entry>``, so a rerun or a crash-and-retry never
-repairs twice. A credit entry is closed after its repair, and a corrected
-leftover is read back (cache first) and checked.
+history).
 
 Run it only on saas 0.1.20 or later (invoice runs hold the same scope lock) and
 with the invoice scheduler paused and drained (INVOICE_SCHEDULER_ENABLED=false,
@@ -57,7 +67,7 @@ from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import AcquisitionType, Bundle
 
 from . import usage_lock
-from .models import Usage
+from .models import RefundRepairItem, Usage
 from .refunds import (
     _wallet_group,
     add_to_pack,
@@ -71,7 +81,13 @@ from .refunds import (
 from .schemas import UsageConsumption
 
 REPAIR = "repair"
+RESUME = "resume"
 OK = "ok"
+PLANNED = "planned"
+CLOSED = "closed"
+CORRECTED = "corrected"
+DONE = "done"
+UNVERIFIED = "unverified"
 CLEAR_DEBT = "clear_debt"
 WALLET = "wallet"
 ACTIVE_PACK = "active_pack"
@@ -188,6 +204,7 @@ def _decide_kind(
         row |= {
             "gives_back": str(missing - unreturned),
             "leftover_after_repair": str(_quota(corrected, asset)),
+            "_corrected": _bundles_json(corrected),
         }
         if unreturned > 0 and credit:
             row["wallet_coins"] = str(unreturned)  # the paid part (rule 2)
@@ -199,8 +216,59 @@ def _decide_kind(
     return kind
 
 
+def _base_row(reversal: Usage, consumption: UsageConsumption) -> dict:
+    return {
+        "reversal": reversal.uid,
+        "charge": (reversal.idempotency_key or "")[len("cancel:") :],
+        "entry": consumption.enrollment_id,
+        "user_prefix": reversal.user_id[:8],
+        "workspace": bool(reversal.workspace_id),
+        "asset": reversal.asset,
+        "refunded": str(-consumption.amount),
+    }
+
+
+async def _marker(reversal: Usage, entry_id: str) -> RefundRepairItem | None:
+    return await RefundRepairItem.find_one({
+        "tenant_id": reversal.tenant_id,
+        "key": repair_key(reversal, entry_id),
+    })
+
+
+def _plan_row(item: RefundRepairItem) -> dict:
+    """The row a marker stands for (its plan, state and kind)."""
+    return {
+        **{k: v for k, v in item.plan.items() if not k.startswith("_")},
+        "kind": item.kind,
+        "state": item.state,
+    }
+
+
 async def assess(
     reversal: Usage, consumption: UsageConsumption, *, redirect: bool = True
+) -> dict:
+    """
+    What to do with one refund item.
+
+    Once the item has a marker, ONLY the marker decides (done: nothing; any
+    other state: resume). Without a marker the refund is judged from the
+    reversal and the entry, as before.
+    """
+    item = await _marker(reversal, consumption.enrollment_id)
+    if item is None:
+        return await _assess_new(reversal, consumption, redirect=redirect)
+    row = {**_base_row(reversal, consumption), **_plan_row(item)}
+    if item.state == DONE:
+        return {**row, "action": OK, "why": "already_repaired"}
+    return {**row, "action": RESUME}
+
+
+async def _assess_new(
+    reversal: Usage,
+    consumption: UsageConsumption,
+    *,
+    redirect: bool = True,
+    check_done: bool = True,
 ) -> dict:
     """What this reversal failed to give back to one entry, and what to do."""
     entry_id = consumption.enrollment_id
@@ -260,7 +328,9 @@ async def assess(
             "invoice_id": entry.invoice_id,
         }
     kind = _decide_kind(row, entry, reversal.asset, after, missing)
-    if await _done(kind, reversal, entry_id, Decimal(row.get("wallet_coins", "0"))):
+    if check_done and await _done(
+        kind, reversal, entry_id, Decimal(row.get("wallet_coins", "0"))
+    ):
         return {**row, "action": OK, "why": "already_repaired"}
     if kind == CLEAR_DEBT and order[0] != reversal.uid:
         return {
@@ -269,6 +339,17 @@ async def assess(
             "why": "reversal_not_latest",
         }
     return row
+
+
+def _bundles_json(bundles: list[Bundle]) -> list[dict]:
+    return [
+        {"asset": b.asset, "quota": str(b.quota), "order": b.order, "unit": b.unit}
+        for b in bundles
+    ]
+
+
+def _bundles_from(rows: list[dict]) -> list[Bundle]:
+    return [Bundle.model_validate(r) for r in rows]
 
 
 def _scope_keys(reversal: Usage, entry_id: str) -> set[str]:
@@ -282,115 +363,274 @@ def _scope_keys(reversal: Usage, entry_id: str) -> set[str]:
 
 
 async def _apply(reversal: Usage, entry_id: str, run_id: str) -> dict:
+    """Do (or resume) one item under the usage locks; see ``_drive``."""
     # The user's active packs are locked too: rule 3 may credit one of them.
     keys = _scope_keys(reversal, entry_id) | await usage_lock.keys_for(
         reversal.tenant_id, reversal.user_id, reversal.workspace_id, reversal.asset
     )
     async with usage_lock.hold(keys):
-        # Everything is decided again under the lock; nothing read before it
-        # is trusted.
         fresh = await Usage.find_one({"uid": reversal.uid})
         consumption = next(c for c in fresh.consumptions if c.enrollment_id == entry_id)
-        # The chosen pack is checked again right before anything is written;
-        # a pack that expired meanwhile is replaced (3 tries), then the
-        # original pack is repaired. Best-effort: it can still expire between
-        # this check and the write, which the verification below reports.
-        for redirect in (True, True, True, False):
-            row = await assess(fresh, consumption, redirect=redirect)
-            if row.get("kind") != ACTIVE_PACK or await pack_is_active(
-                fresh.tenant_id, row["target"]
-            ):
-                break
-        entry = await Enrollment.find_one({"uid": entry_id})
-        if row["action"] != REPAIR:
-            if row.get("why") == "already_repaired" and entry is not None:
-                # A repair saved by an earlier run that stopped before closing
-                # the credit entry is finished now.
-                await close_credit_entry(entry)
+        item = await _marker(fresh, entry_id)
+        if item is None:
+            # The chosen pack is checked again right before anything is
+            # written; a pack that expired meanwhile is replaced (3 tries),
+            # then the original pack is repaired.
+            for redirect in (True, True, True, False):
+                row = await _assess_new(fresh, consumption, redirect=redirect)
+                if row.get("kind") != ACTIVE_PACK or await pack_is_active(
+                    fresh.tenant_id, row["target"]
+                ):
+                    break
+            if row["action"] != REPAIR:
+                return {**row, "applied": False}
+            item = await _create_marker(fresh, entry_id, row, run_id)
+        elif item.state == DONE:
+            row = await assess(fresh, consumption)
             return {**row, "applied": False}
-        key = repair_key(fresh, entry_id)
-        meta = {"charge": fresh.uid, "entry": entry_id, "repair": run_id}
-        kind = row["kind"]
+        return await _drive(item, fresh, consumption, run_id)
 
-        # The wallet pack comes before the usage that marks the item repaired:
-        # a crash in between is repaired on rerun (the wallet key is unique).
-        wallet_coins = Decimal(row.get("wallet_coins", "0"))
+
+async def _create_marker(
+    reversal: Usage, entry_id: str, row: dict, run_id: str
+) -> RefundRepairItem:
+    key = repair_key(reversal, entry_id)
+    plan = {
+        k: v
+        for k, v in row.items()
+        if k not in _base_row_keys() and k not in {"action", "kind"}
+    }
+    plan |= {"usage_key": key, "attempt": 0, "run_id": run_id}
+    item = RefundRepairItem(
+        tenant_id=reversal.tenant_id,
+        user_id=reversal.user_id,
+        workspace_id=reversal.workspace_id,
+        key=key,
+        reversal=reversal.uid,
+        entry=entry_id,
+        kind=row["kind"],
+        state=PLANNED,
+        plan=plan,
+    )
+    try:
+        return await item.save()
+    except DuplicateKeyError:
+        existing = await _marker(reversal, entry_id)
+        if existing is None:
+            raise
+        return existing
+
+
+def _base_row_keys() -> set[str]:
+    return {
+        "reversal",
+        "charge",
+        "entry",
+        "user_prefix",
+        "workspace",
+        "asset",
+        "refunded",
+        "entry_type",
+    }
+
+
+async def _move(item: RefundRepairItem, state: str) -> None:
+    item.state = state
+    await item.save()
+
+
+async def _drive(
+    item: RefundRepairItem, fresh: Usage, consumption: UsageConsumption, run_id: str
+) -> dict:
+    """
+    Run every remaining step of one item; each step is safe to repeat.
+
+    planned -> (wallet, close) -> closed -> correction -> corrected -> verify ->
+    done | unverified. An unverified item repeats the idempotent steps (also
+    re-closing the credit entry) and is verified again.
+    """
+    plan = item.plan
+    entry = await Enrollment.find_one({"uid": item.entry})
+    wallet_coins = Decimal(plan.get("wallet_coins", "0"))
+    if item.state in {PLANNED, UNVERIFIED}:
         if wallet_coins > 0:
-            wallet = await grant_wallet_coins(
+            await grant_wallet_coins(
                 tenant_id=fresh.tenant_id,
                 user_id=fresh.user_id,
                 workspace_id=fresh.workspace_id,
                 asset=fresh.asset,
                 amount=wallet_coins,
                 variant=entry.variant,
-                key=wallet_key(fresh, entry_id),
-                meta_data=meta,
+                key=wallet_key(fresh, item.entry),
+                meta_data={"charge": fresh.uid, "entry": item.entry},
             )
-            row["wallet_entry"] = wallet[0].uid
-        if kind == WALLET:
-            await close_credit_entry(entry)
-            return {**row, "applied": True, "verified": True}
-
-        if kind == ACTIVE_PACK:
-            holder = await Enrollment.find_one({"uid": row["target"]})
-            corrected = add_to_pack(
-                await holder.get_leftover_bundles(),
-                holder,
-                fresh.asset,
-                Decimal(row["missing"]),
-            )
-        else:
-            holder = entry
-            corrected, _ = give_back(
-                consumption.leftover_bundles,
-                entry,
-                fresh.asset,
-                Decimal(row["missing"]),
-            )
-        # Closed BEFORE the repair usage is saved: a crash in between leaves a
+        # Closed BEFORE the correction is saved: a crash in between leaves a
         # closed entry (harmless), never restored credit that can be spent.
         await close_credit_entry(entry)
-        fix = Usage(
+        if item.state == PLANNED:
+            await _move(item, CLOSED)
+    wrote = False
+    if item.kind in {CLEAR_DEBT, ACTIVE_PACK} and item.state in {CLOSED, UNVERIFIED}:
+        wrote = await _correct(item, fresh, consumption, entry)
+        await _move(item, CORRECTED)
+    elif item.state in {CLOSED, UNVERIFIED}:
+        await _move(item, CORRECTED)  # a wallet item has no correction usage
+    verified = await _verify(item, fresh, wrote=wrote)
+    await _move(item, DONE if verified else UNVERIFIED)
+    return {
+        **_base_row(fresh, consumption),
+        **_plan_row(item),
+        "action": REPAIR,
+        "applied": True,
+        "verified": verified,
+    }
+
+
+async def _reselect(
+    item: RefundRepairItem, fresh: Usage, consumption: UsageConsumption
+) -> None:
+    """The chosen pack is gone: pick another (3 tries), else the original pack."""
+    plan = item.plan
+    plan["attempt"] = plan.get("attempt", 0) + 1
+    target = None
+    if plan["attempt"] < 3:
+        entry = await Enrollment.find_one({"uid": item.entry})
+        target = await find_active_pack(
             tenant_id=fresh.tenant_id,
-            user_id=fresh.user_id,
-            workspace_id=fresh.workspace_id,
+            owner_user_id=entry.user_id,
+            owner_workspace_id=entry.workspace_id,
             asset=fresh.asset,
-            amount=Decimal(0),
             variant=fresh.variant,
-            meta_data={
-                "refund_repair": run_id,
-                "reversal": fresh.uid,
-                "gives_back": row["gives_back"],
-                "kind": kind,
-            },
-            idempotency_key=key,
-            actor_type="system",
-            actor_id="refund-repair",
-            consumptions=[
-                UsageConsumption(
-                    enrollment_id=holder.uid,
-                    amount=Decimal(0),
-                    leftover_bundles=corrected,
-                )
-            ],
+            exclude={item.entry},
         )
-        try:
-            await fix.save()
-        except DuplicateKeyError:
-            return {**row, "applied": False, "why": "already_repaired"}
-        # Checked in the database (the source of truth) and as the product
-        # reads it (cache first): a failed cache write leaves the old leftover
-        # cached until its expiry, so that reads as "repaired_unverified".
-        want = Decimal(row["leftover_after_repair"])
-        stored = (await Usage.get_latest_leftovers([holder.uid]))[holder.uid][1]
-        seen = (await Enrollment.get_leftover_bundles_map([holder]))[holder.uid]
-        verified = (
-            _quota(stored, fresh.asset) == want and _quota(seen, fresh.asset) == want
+    if target is not None:
+        plan["target"] = target.uid
+        plan["usage_key"] = f"{item.key}:r{plan['attempt']}"
+    else:
+        # The original pack, as for a refund with no active pack.
+        sub = await _assess_new(fresh, consumption, redirect=False, check_done=False)
+        plan |= {"warning": "no_active_pack", "fallback": True}
+        if sub["action"] == REPAIR:
+            item.kind = sub["kind"]
+            plan |= {k: v for k, v in sub.items() if k in {"missing", "gives_back"}} | {
+                "leftover_after_repair": sub.get("leftover_after_repair"),
+                "_corrected": sub.get("_corrected"),
+                "usage_key": f"{item.key}:fb",
+            }
+        elif sub["action"] == OK:
+            plan["nothing_to_write"] = True
+        else:
+            plan["unresolved"] = sub.get("why", "owner_decision")
+    item.plan = dict(plan)
+    await item.save()
+
+
+async def _correct(
+    item: RefundRepairItem,
+    fresh: Usage,
+    consumption: UsageConsumption,
+    entry: Enrollment,
+) -> bool:
+    """Write the correction usage once per choice; True if this call wrote it."""
+    for _ in range(4):
+        plan = item.plan
+        if (
+            item.kind == ACTIVE_PACK
+            and not plan.get("fallback")
+            and not await pack_is_active(fresh.tenant_id, plan["target"])
+        ):
+            await _reselect(item, fresh, consumption)
+            continue
+        break
+    plan = item.plan
+    if plan.get("nothing_to_write") or plan.get("unresolved"):
+        return False
+    if await Usage.find_one({
+        "tenant_id": fresh.tenant_id,
+        "idempotency_key": plan["usage_key"],
+    }):
+        return False
+    if item.kind == ACTIVE_PACK:
+        holder = await Enrollment.find_one({"uid": plan["target"]})
+        corrected = add_to_pack(
+            await holder.get_leftover_bundles(),
+            holder,
+            fresh.asset,
+            Decimal(plan["missing"]),
         )
-        if kind == ACTIVE_PACK:
-            # Coins on a pack that cannot be drawn from are not repaired.
-            verified = verified and await pack_is_active(fresh.tenant_id, holder.uid)
-        return {**row, "applied": True, "repair_usage": fix.uid, "verified": verified}
+        plan["want"] = str(_quota(corrected, fresh.asset))
+    else:
+        holder = entry
+        corrected = _bundles_from(plan["_corrected"])
+        plan["want"] = plan["leftover_after_repair"]
+    plan["holder"] = holder.uid
+    fix = Usage(
+        tenant_id=fresh.tenant_id,
+        user_id=fresh.user_id,
+        workspace_id=fresh.workspace_id,
+        asset=fresh.asset,
+        amount=Decimal(0),
+        variant=fresh.variant,
+        meta_data={
+            "refund_repair": plan.get("run_id"),
+            "reversal": fresh.uid,
+            "gives_back": plan["gives_back"],
+            "kind": item.kind,
+        },
+        idempotency_key=plan["usage_key"],
+        actor_type="system",
+        actor_id="refund-repair",
+        consumptions=[
+            UsageConsumption(
+                enrollment_id=holder.uid,
+                amount=Decimal(0),
+                leftover_bundles=corrected,
+            )
+        ],
+    )
+    item.plan = dict(plan)
+    await item.save()
+    try:
+        await fix.save()
+    except DuplicateKeyError:
+        return False
+    return True
+
+
+async def _verify(item: RefundRepairItem, fresh: Usage, *, wrote: bool) -> bool:
+    """
+    The repair is really in effect, checked where the product reads it.
+
+    Credit entry closed; wallet complete; a correction usage exists and the
+    coins sit on a pack that can be drawn from (not expired). Right after a
+    write the stored and cached quotas must also match what was planned.
+    """
+    plan = item.plan
+    entry = await Enrollment.find_one({"uid": item.entry})
+    if plan.get("unresolved"):
+        return False
+    if entry.acquisition_type == AcquisitionType.borrowed and entry.status == "active":
+        return False
+    wallet_coins = Decimal(plan.get("wallet_coins", "0"))
+    if wallet_coins > 0:
+        packs = await _wallet_group(fresh.tenant_id, wallet_key(fresh, item.entry))
+        if sum((p.bundles[0].quota for p in packs), Decimal(0)) < wallet_coins:
+            return False
+    if item.kind not in {CLEAR_DEBT, ACTIVE_PACK} or plan.get("nothing_to_write"):
+        return True
+    holder = await Enrollment.find_one({"uid": plan["holder"]})
+    if item.kind == ACTIVE_PACK and not await pack_is_active(
+        fresh.tenant_id, holder.uid
+    ):
+        return False
+    stored = (await Usage.get_latest_leftovers([holder.uid]))[holder.uid][1]
+    seen = (await Enrollment.get_leftover_bundles_map([holder]))[holder.uid]
+    if wrote:
+        want = Decimal(plan["want"])
+        return _quota(stored, fresh.asset) == want == _quota(seen, fresh.asset)
+    # A repair read again later: other usages may have used the coins since,
+    # so the cache must simply agree with the database.
+    return _quota(stored, fresh.asset) == _quota(seen, fresh.asset)
 
 
 async def run(
@@ -422,11 +662,14 @@ async def run(
     for reversal in await Usage.find(query).sort([("created_at", 1)]).to_list():
         for consumption in reversal.consumptions:
             row = await assess(reversal, consumption)
-            if apply and row["action"] == REPAIR:
+            if apply and row["action"] in {REPAIR, RESUME}:
                 row = await _apply(reversal, consumption.enrollment_id, run_id)
+            row = {k: v for k, v in row.items() if not k.startswith("_")}
             key = row["action"] + (
                 f":{row['why']}"
                 if row.get("why")
+                else f":{row['state']}"
+                if row["action"] == RESUME
                 else f":{row['kind']}"
                 if row.get("kind")
                 else ""
@@ -470,9 +713,16 @@ def main(argv: list[str] | None = None) -> int:
         await init_mongo_db(Settings())
         return await run(days=args.days, tenant_id=args.tenant, apply=args.apply)
 
-    summary = asyncio.run(_main())
-    bad = summary["totals"].get("repaired_unverified")
-    return 1 if bad else 0
+    return exit_code(asyncio.run(_main()))
+
+
+def exit_code(summary: dict) -> int:
+    """1 while any item is unverified or unfinished, else 0."""
+    totals = summary["totals"]
+    unfinished = "repaired_unverified" in totals or any(
+        k.startswith("resume") for k in totals
+    )
+    return 1 if unfinished else 0
 
 
 if __name__ == "__main__":

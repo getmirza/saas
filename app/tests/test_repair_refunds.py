@@ -466,7 +466,7 @@ async def test_a_crash_after_the_repair_usage_never_leaves_a_spendable_credit(
 
 
 @pytest.mark.asyncio
-async def test_a_repair_saved_but_not_closed_is_completed_on_retry(
+async def test_a_repair_saved_but_not_closed_is_finished_and_verified_on_retry(
     tenant: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A half-done repair (usage saved, entry still open) is finished by a rerun."""
@@ -484,7 +484,7 @@ async def test_a_repair_saved_but_not_closed_is_completed_on_retry(
 
     row = await repair_refunds._apply(reversal, entry_id, "test")
 
-    assert row.get("why") == "already_repaired"
+    assert row["verified"] is True
     assert (await Enrollment.find_one({"uid": entry_id})).status == "inactive"
 
 
