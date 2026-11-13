@@ -730,21 +730,21 @@ async def test_every_row_refunded_flags_all_coins_and_never_voids(
 async def test_a_payment_arriving_during_recovery_is_not_overwritten(
     tenant_id: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from apps.billing import invoice_services
+
     rows = await _crash_with_rows(tenant_id, monkeypatch, ["3", "1"])
     await _settle(rows[0])
     (invoice,) = await _invoices(tenant_id)
-    original = Enrollment.get_leftover_bundles_map.__func__  # classmethod
+    original = invoice_services._fresh_leftovers
 
-    async def pay_meanwhile(cls: type, enrollments: list) -> dict:
-        monkeypatch.setattr(
-            Enrollment, "get_leftover_bundles_map", classmethod(original)
-        )
+    async def pay_meanwhile(candidates: list) -> dict:
+        # The customer's payment lands after recovery read the invoice and
+        # before it writes.
+        monkeypatch.setattr(invoice_services, "_fresh_leftovers", original)
         await mark_invoice_paid(invoice_id=invoice.uid, purchase_id="purchase-1")
-        return await original(cls, enrollments)
+        return await original(candidates)
 
-    monkeypatch.setattr(
-        Enrollment, "get_leftover_bundles_map", classmethod(pay_meanwhile)
-    )
+    monkeypatch.setattr(invoice_services, "_fresh_leftovers", pay_meanwhile)
 
     await _run(tenant_id, REFERENCE)
 
@@ -860,3 +860,71 @@ async def test_invoice_responses_do_not_expose_debt_row_ids(
             "adjustments": [{"action": "flagged", "coins": "1"}],
             "manual_credit_coins": "1.5",
         }
+
+
+# --- Recovery decides "does this row still owe" from the database, not Redis ---
+
+FAR_FUTURE_TS = 10**13  # a cache entry no later usage write can replace
+
+
+async def _stale_cache(row: Enrollment, bundles: list | None) -> None:
+    from apps.enrollment import leftover_cache
+
+    await leftover_cache.set_many({row.uid: (FAR_FUTURE_TS, bundles)})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cache_says", ["no usage", "untouched"])
+async def test_recovery_tags_a_row_that_owes_in_the_database_whatever_the_cache_says(
+    tenant_id: str, monkeypatch: pytest.MonkeyPatch, cache_says: str
+) -> None:
+    # In the database the 3 coins are spent (debt 3). A stale cache entry says
+    # the row was never used / still holds all its coins, i.e. no debt.
+    from apps.enrollment.schemas import Bundle
+
+    (row,) = await _crash_with_rows(tenant_id, monkeypatch, ["3"])
+    await _stale_cache(
+        row, None if cache_says == "no usage" else [Bundle(asset="coin", quota=3)]
+    )
+
+    await _run(tenant_id, REFERENCE)
+
+    (invoice,) = await _invoices(tenant_id)
+    assert (await Enrollment.get_by_uid(row.uid)).invoice_id == invoice.uid
+    assert "manual_credit_rows" not in (invoice.meta_data or {})  # nothing flagged
+    assert invoice.coin_amount == Decimal(3)
+
+
+@pytest.mark.asyncio
+async def test_recovery_flags_a_row_the_database_says_is_paid_back_despite_the_cache(
+    tenant_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # In the database a reversal restored the coins (debt 0). A stale cache
+    # entry still says they are spent (debt 3).
+    from apps.enrollment.schemas import Bundle
+    from apps.usage.models import Usage
+    from apps.usage.schemas import UsageConsumption
+
+    (row,) = await _crash_with_rows(tenant_id, monkeypatch, ["3"])
+    await Usage(
+        tenant_id=tenant_id,
+        user_id=row.user_id,
+        asset="coin",
+        amount=Decimal(3),
+        idempotency_key=f"reversal-{uuid4()}",
+        consumptions=[
+            UsageConsumption(
+                enrollment_id=row.uid,
+                amount=Decimal(-3),
+                leftover_bundles=[Bundle(asset="coin", quota=3)],
+            )
+        ],
+    ).save()
+    await _stale_cache(row, [Bundle(asset="coin", quota=0)])
+
+    await _run(tenant_id, REFERENCE)
+
+    (invoice,) = await _invoices(tenant_id)
+    assert (await Enrollment.get_by_uid(row.uid)).invoice_id is None
+    assert _credited(invoice) == Decimal(3)
+    assert invoice.coin_amount == Decimal(3)  # the invoice itself is unchanged

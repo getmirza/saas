@@ -13,7 +13,7 @@ from apps.billing.settlement import enrollment_debt
 from apps.config.models import Configuration
 from apps.enrollment.billing_snapshot import debt_by_enrollment
 from apps.enrollment.models import Enrollment
-from apps.enrollment.schemas import AcquisitionType
+from apps.enrollment.schemas import AcquisitionType, Bundle
 
 from .invoice_models import Invoice
 from .invoice_schemas import (
@@ -206,6 +206,26 @@ def _covered_coins(invoice: Invoice) -> dict[str, Decimal]:
     return {uid: Decimal(str(coins)) for uid, coins in stored.items()}
 
 
+async def _fresh_leftovers(rows: list[Enrollment]) -> dict[str, list[Bundle]]:
+    """
+    Leftover bundles read from the database only, never from the Redis cache.
+
+    Recovery tags debt and records money to credit, so "does this row still
+    owe" must not come from a cached entry that a refill or a failed publish
+    left stale. TODO(PR #11): replace with
+    ``Enrollment.get_leftover_bundles_map(rows, fresh=True)`` once it is merged.
+    """
+    from apps.usage.models import Usage
+
+    if not rows:
+        return {}
+    latest = await Usage.get_latest_leftovers([row.uid for row in rows])
+    return {
+        row.uid: latest[row.uid][1] if row.uid in latest else row.bundles
+        for row in rows
+    }
+
+
 async def _complete_interrupted_tagging(invoice: Invoice) -> None:
     """
     Tag exactly the debt rows an open invoice was built from that still owe.
@@ -267,9 +287,7 @@ async def _complete_interrupted_tagging(invoice: Invoice) -> None:
         for row in rows.values()
         if row.invoice_id != invoice.uid and not row.is_deleted and not row.paid_at
     ]
-    leftovers = (
-        await Enrollment.get_leftover_bundles_map(candidates) if candidates else {}
-    )
+    leftovers = await _fresh_leftovers(candidates)
     take: list[Enrollment] = []
     lost: dict[str, Decimal] = {}
     for uid in ids:
