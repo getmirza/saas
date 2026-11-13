@@ -207,7 +207,10 @@ async def select_enrollment(
             if enrollment.acquisition_type != AcquisitionType.trial
         ]
 
-    leftovers = await Enrollment.get_leftover_bundles_map(active_enrollments)
+    # A spend writes a new leftover under the lock: it starts from the database.
+    leftovers = await Enrollment.get_leftover_bundles_map(
+        active_enrollments, fresh=True
+    )
     for enrollment in active_enrollments:
         using = await use_enrollment_quota(
             enrollment=enrollment,
