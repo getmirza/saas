@@ -46,7 +46,8 @@ MONTH_3 = timedelta(days=70)
 async def billing_rows(tenant: str) -> AsyncGenerator[None]:
     async def wipe() -> None:
         for model in (Invoice, CreditNote):
-            for row in await model.find({"tenant_id": tenant, "user_id": USER}).to_list():
+            query = {"tenant_id": tenant, "user_id": USER}
+            for row in await model.find(query).to_list():
                 await row.delete()
 
     await wipe()
@@ -93,10 +94,12 @@ async def _invoiced_and_refunded(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("billing_rows")
-async def test_refund_of_an_invoiced_charge_makes_a_credit_note_and_changes_nothing_else(
+async def test_refund_of_an_invoiced_charge_makes_a_credit_note_only(
     authenticated_client: httpx.AsyncClient, tenant: str
 ) -> None:
-    usage, invoice = await _invoiced_and_refunded(authenticated_client, tenant, "4.5", 96001)
+    usage, invoice = await _invoiced_and_refunded(
+        authenticated_client, tenant, "4.5", 96001
+    )
 
     (note,) = await _notes(tenant)
     assert (note.invoice_id, note.user_id) == (invoice.uid, USER)
@@ -265,7 +268,7 @@ async def test_refund_of_a_paid_charge_goes_to_the_wallet(
 
 
 @pytest.mark.asyncio
-async def test_refund_of_a_partly_paid_charge_clears_the_debt_and_pays_the_rest_to_the_wallet(
+async def test_refund_of_a_partly_paid_charge_clears_debt_and_pays_the_rest_to_wallet(
     authenticated_client: httpx.AsyncClient, tenant: str
 ) -> None:
     usage = await _charge(tenant, "4.5", 96103)
@@ -350,7 +353,8 @@ async def test_with_no_active_pack_the_original_is_credited_and_a_warning_is_log
 
     assert await _leftover(old) == Decimal(2)  # current behaviour
     trace_id = response.headers["X-Trace-ID"]
-    warnings = [r.getMessage() for r in caplog.records if "no_active_pack" in r.getMessage()]
+    messages = [r.getMessage() for r in caplog.records]
+    warnings = [m for m in messages if "no_active_pack" in m]
     assert len(warnings) == 1
     assert trace_id in warnings[0]
     assert usage.uid in warnings[0]
@@ -370,3 +374,24 @@ async def test_an_unexpired_pack_is_still_credited_directly(
     assert await _leftover(pack) == Decimal(5)
     assert await _leftover(other) == Decimal(5)
     assert drawn in {pack.uid, other.uid}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("billing_rows")
+async def test_two_cancels_at_once_make_one_credit_note_and_one_wallet_pack(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    paid = await _charge(tenant, "2", 96302)
+    await _settle(tenant, "2")  # the oldest debt is paid first
+    invoiced = await _charge(tenant, "4.5", 96301)
+    await _issue(tenant)
+
+    await asyncio.gather(
+        *(
+            _cancel(authenticated_client, usage)
+            for usage in (invoiced, invoiced, paid, paid)
+        )
+    )
+
+    assert len(await _notes(tenant)) == 1
+    assert len(await _wallet_packs(tenant)) == 1

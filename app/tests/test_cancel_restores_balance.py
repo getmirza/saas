@@ -29,8 +29,13 @@ USER = uid(95001)
 
 
 async def _clean(tenant_id: str) -> None:
-    from apps.billing.invoice_models import CreditNote
+    from apps.billing.invoice_models import CreditNote, Invoice
 
+    for invoice in await Invoice.find({
+        "tenant_id": tenant_id,
+        "user_id": USER,
+    }).to_list():
+        await invoice.delete()
     for note in await CreditNote.find({
         "tenant_id": tenant_id,
         "user_id": USER,

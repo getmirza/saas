@@ -1,17 +1,19 @@
 """The one-time repair of refunds that gave nothing back (apps.usage.repair_refunds)."""
 
 import asyncio
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 import httpx
 import pytest
 
+from apps.billing.invoice_models import CreditNote
+from apps.billing.invoice_services import issue_monthly_invoices
 from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import Bundle
 from apps.usage import repair_refunds
 from apps.usage.models import Usage
 from apps.usage.schemas import UsageConsumption
-from tests.conftest import uid
 from tests.test_cancel_restores_balance import (
     USER,
     _cancel,
@@ -116,25 +118,6 @@ async def test_apply_gives_back_a_pack_the_usage_emptied(tenant: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_paid_or_invoiced_entry_is_left_for_the_owner(tenant: str) -> None:
-    paid = await _charge(tenant, "1.2", 95304)
-    await _settle(tenant, "1.2")
-    await _old_reversal(paid)
-    billed = await _charge(tenant, "2.4", 95305)
-    entry = await Enrollment.find_one({"uid": billed.consumptions[0].enrollment_id})
-    await entry.set({"invoice_id": uid(95399)})
-    await _old_reversal(billed)
-    debt = await _snapshot(tenant)
-
-    rows, _ = await _run(tenant, apply=True)
-
-    why = {r["charge"]: (r["action"], r.get("why")) for r in rows}
-    assert why[paid.uid] == ("owner_decision", "paid")
-    assert why[billed.uid] == ("owner_decision", "invoiced")
-    assert await _snapshot(tenant) == debt
-
-
-@pytest.mark.asyncio
 async def test_a_reversal_that_is_no_longer_latest_is_not_rewritten(
     tenant: str,
 ) -> None:
@@ -227,3 +210,153 @@ async def test_a_stale_cached_leftover_is_reported_as_unverified(
     [row] = [r for r in rows if r["charge"] == usage.uid]
     assert (row["applied"], row["verified"]) == (True, False)
     assert summary["totals"]["repaired_unverified"]["count"] == 1
+
+
+# ---- the owner's three rules, applied to old refunds
+
+
+def _only(rows: list[dict], usage: Usage) -> dict:
+    [row] = [r for r in rows if r["charge"] == usage.uid]
+    return row
+
+
+@pytest.mark.asyncio
+async def test_rule_1_an_invoiced_old_refund_becomes_one_credit_note(
+    tenant: str,
+) -> None:
+    from apps.billing.invoice_models import Invoice
+
+    usage = await _charge(tenant, "2.4", 95305)
+    await issue_monthly_invoices(tenant_id=tenant, force=True)
+    entry = await Enrollment.find_one({"uid": usage.consumptions[0].enrollment_id})
+    invoice = await Invoice.find_one({"uid": entry.invoice_id})
+    await _old_reversal(usage)
+    debt = await _snapshot(tenant)
+
+    dry, _ = await _run(tenant)
+    rows, _ = await _run(tenant, apply=True)
+    again, _ = await _run(tenant, apply=True)
+
+    assert (_only(dry, usage)["action"], _only(dry, usage)["kind"]) == (
+        "repair",
+        "credit_note",
+    )
+    assert await CreditNote.find({"tenant_id": tenant, "user_id": USER}).count() == 1
+    note = await CreditNote.find_one({"tenant_id": tenant, "user_id": USER})
+    assert (note.invoice_id, note.coin_amount) == (invoice.uid, Decimal("2.4"))
+    assert _only(rows, usage)["applied"] is True
+    assert _only(again, usage).get("why") == "already_repaired"
+    assert await _snapshot(tenant) == debt  # debt and invoice are not changed
+    same = await Invoice.find_one({"uid": invoice.uid})
+    assert same.coin_amount == Decimal("2.4")
+    await invoice.delete()
+
+
+@pytest.mark.asyncio
+async def test_rule_2_a_paid_old_refund_goes_to_the_wallet_once(tenant: str) -> None:
+    usage = await _charge(tenant, "1.2", 95304)
+    await _settle(tenant, "1.2")
+    await _old_reversal(usage)
+
+    dry, _ = await _run(tenant)
+    rows, _ = await _run(tenant, apply=True)
+    again, _ = await _run(tenant, apply=True)
+
+    assert _only(dry, usage)["kind"] == "wallet"
+    assert _only(rows, usage)["applied"] is True
+    assert _only(again, usage).get("why") == "already_repaired"
+    wallets = await Enrollment.find({
+        "tenant_id": tenant,
+        "user_id": USER,
+        "meta_data.wallet_refund": True,
+    }).to_list()
+    assert [w.bundles[0].quota for w in wallets] == [Decimal("1.2")]
+    assert await _snapshot(tenant) == (Decimal("1.2"), Decimal(0), Decimal("101.2"))
+
+
+@pytest.mark.asyncio
+async def test_rule_2_a_partly_paid_old_refund_clears_the_rest_and_pays_the_paid_part(
+    tenant: str,
+) -> None:
+    usage = await _charge(tenant, "4.5", 95310)
+    await _settle(tenant, "1")
+    await _old_reversal(usage)
+
+    await _run(tenant, apply=True)
+    await _run(tenant, apply=True)
+
+    wallets = await Enrollment.find({
+        "tenant_id": tenant,
+        "user_id": USER,
+        "meta_data.wallet_refund": True,
+    }).to_list()
+    assert [w.bundles[0].quota for w in wallets] == [Decimal(1)]
+    assert await _snapshot(tenant) == (Decimal(1), Decimal(0), Decimal(101))
+
+
+async def _expired_drained_pack(tenant: str, charge_key: int) -> Usage:
+    old = await _pack(tenant, "2", expire_at=datetime.now() + timedelta(hours=1))
+    usage = await _charge(tenant, "2", charge_key)
+    await old.set({"expire_at": datetime.now() - timedelta(minutes=1)})
+    return usage
+
+
+async def _leftover_of(pack: Enrollment) -> Decimal:
+    fresh = await Enrollment.find_one({"uid": pack.uid})
+    return sum((b.quota for b in await fresh.get_leftover_bundles()), Decimal(0))
+
+
+@pytest.mark.asyncio
+async def test_rule_3_an_old_refund_on_an_expired_pack_goes_to_the_soonest_active_pack(
+    tenant: str,
+) -> None:
+    usage = await _expired_drained_pack(tenant, 95311)
+    await _old_reversal(usage)
+    never = await _pack(tenant, "1")
+    soon = await _pack(tenant, "1", expire_at=datetime.now() + timedelta(days=2))
+    later = await _pack(tenant, "1", expire_at=datetime.now() + timedelta(days=9))
+
+    dry, _ = await _run(tenant)
+    await _run(tenant, apply=True)
+    await _run(tenant, apply=True)  # repeat: once
+
+    assert _only(dry, usage)["kind"] == "active_pack"
+    assert [await _leftover_of(p) for p in (never, soon, later)] == [
+        Decimal(1),
+        Decimal(3),
+        Decimal(1),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_rule_3_with_no_active_pack_the_original_pack_is_repaired_as_before(
+    tenant: str,
+) -> None:
+    old = await _pack(tenant, "2", expire_at=datetime.now() + timedelta(hours=1))
+    usage = await _charge(tenant, "3", 95312)  # 2 from the pack, 1 on credit
+    await old.set({"expire_at": datetime.now() - timedelta(minutes=1)})
+    await _old_reversal(usage)  # the drained pack is dropped: nothing went back
+
+    rows, _ = await _run(tenant, apply=True)
+
+    [row] = [r for r in rows if r["entry"] == old.uid]
+    assert (row["kind"], row["warning"], row["applied"]) == (
+        "clear_debt",
+        "no_active_pack",
+        True,
+    )
+    assert await _leftover_of(old) == Decimal(2)
+
+
+@pytest.mark.asyncio
+async def test_a_refund_by_the_fixed_cancel_without_active_pack_is_not_moved_later(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    usage = await _expired_drained_pack(tenant, 95313)
+    await _cancel(authenticated_client, usage)
+    later = await _pack(tenant, "1")  # bought after the refund
+
+    rows, _ = await _run(tenant, apply=True)
+
+    assert _only(rows, usage)["action"] == "ok"
+    assert await _leftover_of(later) == Decimal(1)

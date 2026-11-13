@@ -83,7 +83,7 @@ class CreditNoteSchema(TenantUserEntitySchema):
     coin_amount: Decimal
     remaining: Decimal
     status: CreditNoteStatus = CreditNoteStatus.open
-    applications: list[CreditNoteApplication] = []
+    applications: list[CreditNoteApplication] = Field(default_factory=list)
     # Unique per tenant: ``credit-note:cancel:<usage>:<entry>`` or the repair key.
     idempotency_key: str
     meta_data: dict | None = None

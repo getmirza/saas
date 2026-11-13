@@ -1,6 +1,5 @@
 import logging
 from datetime import datetime
-from decimal import Decimal
 
 from fastapi import Request
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
@@ -9,29 +8,15 @@ from fastapi_mongo_base.utils import usso_routes
 from pymongo.errors import DuplicateKeyError
 from usso import UserData
 
-from apps.billing.invoice_services import record_credit_note
 from apps.config.models import Configuration
-from apps.enrollment.models import Enrollment
-from apps.enrollment.schemas import Bundle
 from utils.access import own_ids, require_own_or_scope, require_scope
 from utils.not_found import NotFoundIs404Mixin
 
 from . import usage_lock
 from .actor import usage_actor
 from .models import Usage
-from .refunds import (
-    INVOICED,
-    PAID,
-    add_to_pack,
-    close_credit_entry,
-    find_active_pack,
-    grant_wallet_coins,
-    is_expired,
-    refund_entry,
-    refund_logger,
-    warn_no_active_pack,
-)
-from .schemas import UsageConsumption, UsageCreateSchema, UsageSchema
+from .refunds import plan_reversal, refund_logger
+from .schemas import UsageCreateSchema, UsageSchema
 from .services import record_usage
 
 logger = logging.getLogger(__name__)
@@ -285,109 +270,15 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
         if existing:
             return existing
 
-        lines: dict[str, UsageConsumption] = {}
-        not_given_back: dict[str, dict[str, str]] = {}
-        redirected: dict[str, dict[str, str]] = {}
-        enrollment_ids = [c.enrollment_id for c in item.consumptions]
-        enrollments = await Enrollment.find({
-            "uid": {"$in": enrollment_ids},
-            "is_deleted": False,
-        }).to_list()
-        enrollments_by_id = {e.uid: e for e in enrollments}
-        now = datetime.now()
-
-        async def leftover_of(entry: Enrollment) -> list[Bundle]:
-            line = lines.get(entry.uid)
-            return line.leftover_bundles if line else await entry.get_leftover_bundles()
-
-        def put(entry_id: str, amount: Decimal, leftover: list[Bundle]) -> None:
-            line = lines.get(entry_id)
-            lines[entry_id] = UsageConsumption(
-                enrollment_id=entry_id,
-                amount=(line.amount if line else Decimal(0)) + amount,
-                leftover_bundles=leftover,
-            )
-
-        for consumption in item.consumptions:
-            enrollment = enrollments_by_id.get(consumption.enrollment_id)
-            if not enrollment:
-                continue
-            if is_expired(enrollment, now):
-                # Rule 3: the coins go to the user's active pack, not to a pack
-                # nobody can use. With none, the original pack gets them.
-                target = await find_active_pack(
-                    tenant_id=user.tenant_id,
-                    user_id=item.user_id,
-                    workspace_id=item.workspace_id,
-                    asset=item.asset,
-                    variant=item.variant,
-                    exclude={enrollment.uid},
-                )
-                if target:
-                    put(
-                        target.uid,
-                        -consumption.amount,
-                        add_to_pack(
-                            await leftover_of(target),
-                            target,
-                            item.asset,
-                            consumption.amount,
-                        ),
-                    )
-                    redirected[enrollment.uid] = {
-                        "to": target.uid,
-                        "amount": str(consumption.amount),
-                    }
-                    continue
-                warn_no_active_pack(
-                    usage_id=item.uid,
-                    entry_id=enrollment.uid,
-                    amount=consumption.amount,
-                )
-            leftover_bundles, kept = refund_entry(
-                await leftover_of(enrollment),
-                enrollment,
-                item.asset,
-                consumption.amount,
-            )
-            if kept:
-                kept_key = f"{cancel_key}:{enrollment.uid}"
-                amount = Decimal(kept["amount"])
-                if kept["reason"] == INVOICED:
-                    # Rule 1: invoice and debt stay; the next invoice is lowered.
-                    note = await record_credit_note(
-                        tenant_id=user.tenant_id,
-                        invoice_id=kept["invoice_id"],
-                        amount=amount,
-                        key=kept_key,
-                        user_id=item.user_id,
-                        workspace_id=item.workspace_id,
-                        meta_data={"charge": item.uid, "entry": enrollment.uid},
-                    )
-                    kept |= {"given_as": "credit_note", "credit_note_id": note.uid}
-                elif kept["reason"] == PAID:
-                    # Rule 2: already paid, so the coins go to the wallet.
-                    wallet = await grant_wallet_coins(
-                        tenant_id=user.tenant_id,
-                        user_id=item.user_id,
-                        workspace_id=item.workspace_id,
-                        asset=item.asset,
-                        amount=amount,
-                        variant=enrollment.variant,
-                        key=f"refund-paid:{kept_key}",
-                        meta_data={"charge": item.uid, "entry": enrollment.uid},
-                    )
-                    kept |= {"given_as": "wallet", "wallet_entry_id": wallet.uid}
-                not_given_back[enrollment.uid] = kept
-            # Closed before the reversal is saved: a crash in between leaves a
-            # closed entry (harmless), never refunded coins that can be spent.
-            await close_credit_entry(enrollment)
-            put(enrollment.uid, -consumption.amount, leftover_bundles)
-        cancel_consumptions = list(lines.values())
+        plan = await plan_reversal(
+            tenant_id=user.tenant_id, item=item, cancel_key=cancel_key
+        )
+        cancel_consumptions = list(plan.lines.values())
+        not_given_back = plan.not_given_back
 
         if not_given_back:
             refund_logger().warning(
-                "usage.cancel_not_given_back usage=%s user=%s entries=%s",
+                "usage.cancel_not_restored_on_entry usage=%s user=%s entries=%s",
                 item.uid,
                 item.user_id[:8],
                 not_given_back,
@@ -400,21 +291,9 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             asset=item.asset,
             amount=item.amount,
             variant=item.variant,
-            # Coins already paid, or already on an invoice, are not given back
-            # here; the reversal names them, with the reason, for the owner.
-            meta_data=(
-                {
-                    **(item.meta_data or {}),
-                    **(
-                        {"refund_not_given_back": not_given_back}
-                        if not_given_back
-                        else {}
-                    ),
-                    **({"refund_redirected": redirected} if redirected else {}),
-                }
-                if not_given_back or redirected
-                else item.meta_data
-            ),
+            # Coins already paid, or on an invoice, are not restored on their
+            # entry; the reversal names where they went (wallet, credit note).
+            meta_data=plan.meta_data(item.meta_data),
             # The cancellation is recorded under whoever cancelled, not under
             # whoever sent the original usage.
             actor_type=cancelled_by[0],

@@ -4,8 +4,8 @@ from decimal import Decimal
 from typing import Final
 
 import pytz
-from pymongo.errors import DuplicateKeyError
 from persiantools.jdatetime import JalaliDateTime
+from pymongo.errors import DuplicateKeyError
 
 from apps.config.models import Configuration
 from apps.enrollment.billing_snapshot import debt_by_enrollment
