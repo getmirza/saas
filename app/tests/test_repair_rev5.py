@@ -5,6 +5,7 @@ obligations that outlive the date window (and a way to resolve them), no raw
 ids in the default output, and the built-in self-check.
 """
 
+import asyncio
 import json
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -16,7 +17,6 @@ from apps.enrollment import leftover_cache
 from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import Bundle
 from apps.usage import repair_refunds
-from apps.usage.models import RefundRepairItem
 from apps.usage.services import create_usage
 from tests.test_cancel_restores_balance import USER, _charge, _pack, _snapshot
 from tests.test_cancel_restores_balance import tenant as tenant_fixture
@@ -30,6 +30,10 @@ D = Decimal
 async def _avail(pack: Enrollment) -> Decimal:
     fresh = await Enrollment.find_one({"uid": pack.uid})
     return sum((b.quota for b in await fresh.get_leftover_bundles(fresh=True)), D(0))
+
+
+def _numbers(owed: dict) -> dict[str, Decimal]:
+    return {k: D(v) for k, v in owed.items()}
 
 
 def _stale_cache(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -61,8 +65,12 @@ async def test_a_coin_is_never_moved_twice_across_two_hops_and_two_items(
         await _run(tenant, apply=True)  # both corrected on P, unverified
     assert await _avail(p) == 4
     spend = await create_usage(
-        tenant_id=tenant, user_id=USER, asset="coin", amount=D(3),
-        enrollment_id=p.uid, idempotency_key="spend-83003",
+        tenant_id=tenant,
+        user_id=USER,
+        asset="coin",
+        amount=D(3),
+        enrollment_id=p.uid,
+        idempotency_key="spend-83003",
     )
     await spend.save()  # 1 coin of the 4 is left on P
     await p.set({"expire_at": datetime.now() - timedelta(seconds=1)})
@@ -95,8 +103,12 @@ async def test_the_second_hop_of_one_item_keeps_the_first_hops_accounting(
         _stale_cache(m)
         await _run(tenant, apply=True)
     spend = await create_usage(
-        tenant_id=tenant, user_id=USER, asset="coin", amount=D(3),
-        enrollment_id=p.uid, idempotency_key="spend-83013",
+        tenant_id=tenant,
+        user_id=USER,
+        asset="coin",
+        amount=D(3),
+        enrollment_id=p.uid,
+        idempotency_key="spend-83013",
     )
     await spend.save()
     await p.set({"expire_at": datetime.now() - timedelta(seconds=1)})
@@ -133,7 +145,9 @@ async def test_the_repair_clears_a_poisoned_cache_entry(
     _, second = await _run(tenant, apply=True)
 
     assert await _avail(p) == 5
-    assert (await _snapshot(tenant))[0] == 5  # what the product reads, not 999
+    fresh = await Enrollment.find_one({"uid": p.uid})
+    shown = await fresh.get_leftover_bundles()  # the cache-first read (display)
+    assert sum((b.quota for b in shown), D(0)) == 5  # not the poisoned 999
     assert repair_refunds.exit_code(second) == 0, first
 
 
@@ -146,6 +160,7 @@ async def test_a_repair_stops_unverified_when_the_cache_cannot_be_cleared(
     await _old_reversal(charge)
 
     async def down(ids: list[str]) -> bool:
+        await asyncio.sleep(0)
         return False
 
     with monkeypatch.context() as m:
@@ -189,11 +204,9 @@ async def test_a_fully_gift_settled_refund_is_counted_once(tenant: str) -> None:
 
     _, summary = await _run(tenant)
 
-    assert summary["totals"]["owner_decision:gift_settled"] == {
-        "count": 1,
-        "coins": "3.0",
-    }
-    assert summary["owed"] == {"owner_decision:gift_settled": "3.0"}
+    bucket = summary["totals"]["owner_decision:gift_settled"]
+    assert (bucket["count"], D(bucket["coins"])) == (1, D(3))
+    assert _numbers(summary["owed"]) == {"owner_decision:gift_settled": D(3)}
 
 
 async def _fixture_credit_unpaid(t: str) -> None:
@@ -226,8 +239,10 @@ async def _fixture_invoiced(t: str) -> None:
 
 async def _fixture_two_on_pack(t: str) -> None:
     await _pack(t, "4")
-    await _old_reversal(await _charge(t, "2", 81106))
-    await _old_reversal(await _charge(t, "3", 81107))
+    first = await _charge(t, "2", 81106)
+    second = await _charge(t, "3", 81107)  # drains the pack: both refunds are lost
+    await _old_reversal(first)
+    await _old_reversal(second)
 
 
 @pytest.mark.asyncio
@@ -286,7 +301,7 @@ async def test_an_owed_coin_stays_visible_after_the_window_until_resolved(
 
     later = await _outside_window(tenant)
     assert repair_refunds.exit_code(later) == 3
-    assert later["owed"] == {"owner_decision:gift_settled": "1"}
+    assert _numbers(later["owed"]) == {"owner_decision:gift_settled": D(1)}
 
     rows: list[dict] = []
     await repair_refunds.run(days=30, tenant_id=tenant, emit=rows.append)
@@ -307,7 +322,7 @@ async def test_a_fully_skipped_item_is_remembered_by_an_apply(tenant: str) -> No
 
     later = await _outside_window(tenant)
 
-    assert later["owed"] == {"owner_decision:gift_settled": "3.0"}
+    assert _numbers(later["owed"]) == {"owner_decision:gift_settled": D(3)}
     assert repair_refunds.exit_code(later) == 3
 
 
@@ -347,7 +362,10 @@ async def test_apply_prints_and_passes_the_self_check(tenant: str) -> None:
     lines: list[dict] = []
 
     summary = await repair_refunds.run(
-        days=30, tenant_id=tenant, apply=True, invoices_paused=True,
+        days=30,
+        tenant_id=tenant,
+        apply=True,
+        invoices_paused=True,
         emit=lines.append,
     )
 
@@ -375,7 +393,10 @@ async def test_a_broken_invariant_makes_apply_exit_non_zero(tenant: str) -> None
         await pack.delete()  # coins that should exist are gone
 
     summary = await repair_refunds.run(
-        days=30, tenant_id=tenant, apply=True, invoices_paused=True,
+        days=30,
+        tenant_id=tenant,
+        apply=True,
+        invoices_paused=True,
         emit=lambda _: None,
     )
 

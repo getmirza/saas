@@ -71,6 +71,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import json
@@ -106,6 +107,7 @@ from .schemas import UsageConsumption
 
 REPAIR = "repair"
 RESUME = "resume"
+OWNER = "owner_decision"  # marker kind: an item deliberately not repaired
 OK = "ok"
 PLANNED = "planned"
 CLOSED = "closed"
@@ -148,7 +150,7 @@ async def _usages_on(entry_id: str) -> list[Usage]:
     return (
         await Usage
         .find({"consumptions.enrollment_id": entry_id, "is_deleted": False})
-        .sort([("created_at", DESCENDING)])
+        .sort([("created_at", DESCENDING), ("seq", DESCENDING)])
         .to_list()
     )
 
@@ -371,6 +373,10 @@ async def assess(
     if item is None:
         return await _assess_new(reversal, consumption, redirect=redirect)
     row = {**_base_row(reversal, consumption), **_plan_row(item)}
+    if item.kind == OWNER:
+        if item.plan.get("owed_open"):
+            return {**row, "action": "owner_decision", "why": item.plan["why"]}
+        return {**row, "action": OK, "why": "resolved"}
     if item.state == DONE:
         return {**row, "action": OK, "why": "already_repaired"}
     return {**row, "action": RESUME}
@@ -559,6 +565,33 @@ async def _apply(reversal: Usage, entry_id: str, run_id: str) -> dict:
         return await _drive(item, fresh, consumption, run_id)
 
 
+async def _remember_owner_decision(
+    reversal: Usage, consumption: UsageConsumption, row: dict, run_id: str
+) -> None:
+    """
+    Keep a deliberately skipped item in the database (state done, kind
+    ``owner_decision``), so the obligation is reported whatever the date window
+    until the owner resolves it. Writes only this marker.
+    """
+    entry_id = consumption.enrollment_id
+    key = repair_key(reversal, entry_id)
+    plan = {k: v for k, v in row.items() if k not in _base_row_keys() and k != "action"}
+    plan |= {"usage_key": key, "run_id": run_id, "owed_open": True}
+    item = RefundRepairItem(
+        tenant_id=reversal.tenant_id,
+        user_id=reversal.user_id,
+        workspace_id=reversal.workspace_id,
+        key=key,
+        reversal=reversal.uid,
+        entry=entry_id,
+        kind=OWNER,
+        state=DONE,
+        plan=plan,
+    )
+    with contextlib.suppress(DuplicateKeyError):
+        await item.save()
+
+
 async def _create_marker(
     reversal: Usage, entry_id: str, row: dict, run_id: str
 ) -> RefundRepairItem:
@@ -575,6 +608,7 @@ async def _create_marker(
         # Credited to the original pack because no active pack existed: its
         # availability is not checked (that was the rule's explicit fallback).
         "fallback": row.get("warning") == "no_active_pack",
+        "owed_open": bool(_owed(row)),
     }
     item = RefundRepairItem(
         tenant_id=reversal.tenant_id,
@@ -635,11 +669,28 @@ async def _drive(
         if item.state == PLANNED:
             await _move(item, CLOSED)
     wrote = False
-    if item.state in {CLOSED, UNVERIFIED}:
-        if item.kind in {CLEAR_DEBT, ACTIVE_PACK}:
-            wrote = await _correct(item, fresh, consumption, entry)
-        await _move(item, CORRECTED)
+    try:
+        if item.state in {CLOSED, UNVERIFIED}:
+            if item.kind in {CLEAR_DEBT, ACTIVE_PACK}:
+                wrote = await _correct(item, fresh, consumption, entry)
+            await _move(item, CORRECTED)
+        # The live cancel's protocol: clear before the write (in ``_correct``)
+        # and again after it, every time, so a replay also clears a stale or
+        # poisoned entry. Only clears, never writes a value.
+        ids = [x for x in (item.plan.get("holder"), item.entry) if x]
+        await _require_cleared(ids)
+    except RepairCacheError:
+        item.plan = {**item.plan, "cache": "unavailable"}
+        await _move(item, UNVERIFIED)
+        return {
+            **_base_row(fresh, consumption),
+            **_plan_row(item),
+            "action": REPAIR,
+            "applied": True,
+            "verified": False,
+        }
     await _grant_wallet(item, fresh, entry)
+    item.plan = {k: v for k, v in item.plan.items() if k != "cache"}
     verified = await _verify(item, fresh, wrote=wrote)
     await _move(item, DONE if verified else UNVERIFIED)
     return {
@@ -685,6 +736,7 @@ async def _grant_wallet(
             plan |= {
                 "wallet_owner_decision": str(due),
                 "owner_reason": _owner_reason(by),
+                "owed_open": plan.get("resolved") is None,
             }
             due = Decimal(0)
     plan["wallet_due"] = str(due)
@@ -895,6 +947,7 @@ async def _correct(
     )
     item.plan = dict(plan)
     await item.save()
+    await _require_cleared([holder.uid])  # before the write
     try:
         await fix.save()
     except DuplicateKeyError:
@@ -953,7 +1006,7 @@ async def _unfinished(
     A marker whose reversal (or consumption) no longer exists is an orphan: it
     is returned with ``None`` so it is listed, never a crash.
     """
-    query: dict = {"state": {"$ne": DONE}}
+    query: dict = {"$or": [{"state": {"$ne": DONE}}, {"plan.owed_open": True}]}
     if tenant_id:
         query["tenant_id"] = tenant_id
     found = []
@@ -982,6 +1035,7 @@ ID_FIELDS = (
     "invoice_id",
     "wallet_entry",
     "usage_key",
+    "moves",
 )
 
 
@@ -1040,23 +1094,47 @@ def _window_query(since: datetime, tenant_id: str | None) -> dict:
     return query
 
 
+def _owed(fields: dict) -> dict[str, Decimal]:
+    """The coins a row/plan leaves for the owner, by reason (each coin once)."""
+    owed: dict[str, Decimal] = {}
+    if fields.get("manual_credit"):
+        owed["manual_credit"] = Decimal(fields["manual_credit"])
+    if fields.get("wallet_owner_decision"):
+        reason = fields.get("owner_reason", "zero_debt_settled")
+        key = f"owner_decision:{reason}"
+        owed[key] = owed.get(key, Decimal(0)) + Decimal(fields["wallet_owner_decision"])
+    return owed
+
+
+async def _act(
+    apply: bool, reversal: Usage, consumption: UsageConsumption, run_id: str
+) -> dict:
+    """Assess one item; in apply mode also repair it or remember the skip."""
+    row = await assess(reversal, consumption)
+    if not apply:
+        return row
+    if row["action"] in {REPAIR, RESUME}:
+        return await _apply(reversal, consumption.enrollment_id, run_id)
+    if row["action"] == "owner_decision" and (
+        f"owner_decision:{row.get('why')}" in DELIBERATE
+    ):
+        await _remember_owner_decision(reversal, consumption, row, run_id)
+    return row
+
+
 def _count(totals: dict, row: dict) -> None:
-    """Add one emitted row to the summary buckets."""
-    buckets = [(_bucket_key(row), Decimal(row.get("missing", "0")))]
-    if row.get("manual_credit"):
-        # Repaired in part: the rest is still owed (manual credit).
-        buckets.append(("manual_credit", Decimal(row["manual_credit"])))
-    if row.get("wallet_owner_decision"):
-        # Repaired in part: the settled part waits for the owner.
-        reason = row.get("owner_reason", "zero_debt_settled")
-        buckets.append((
-            f"owner_decision:{reason}",
-            Decimal(row["wallet_owner_decision"]),
-        ))
-    for key, coins in buckets:
-        bucket = totals.setdefault(key, {"count": 0, "coins": Decimal(0)})
-        bucket["count"] += 1
-        bucket["coins"] += coins
+    """Add one emitted row, once, to the summary buckets (coins = its refund)."""
+    bucket = totals.setdefault(_bucket_key(row), {"count": 0, "coins": Decimal(0)})
+    bucket["count"] += 1
+    bucket["coins"] += Decimal(row.get("missing", "0"))
+
+
+def _add_owed(owed: dict, row: dict) -> None:
+    """Coins still owed to the owner, unless the owner already resolved them."""
+    if row.get("owed_open", True) is False:
+        return
+    for key, coins in _owed(row).items():
+        owed[key] = owed.get(key, Decimal(0)) + coins
 
 
 def _orphan_row(item: RefundRepairItem) -> dict:
@@ -1070,6 +1148,106 @@ def _orphan_row(item: RefundRepairItem) -> dict:
         "entry": item.entry,
         "_user": item.user_id,
         "_tenant": item.tenant_id,
+    }
+
+
+async def _delivered(item: RefundRepairItem, reversal: Usage) -> Decimal:
+    """
+    Coins this item put back, measured in the database: its FIRST correction
+    usage (a move to another pack later does not deliver more), plus its wallet
+    packs, plus what an older reversal had already restored.
+    """
+    keys = [item.key, *(f"{item.key}:r{n}" for n in (1, 2)), f"{item.key}:fb"]
+    found = [
+        u for u in [await _find_usage(item.tenant_id, k) for k in keys] if _is_ours(u)
+    ]
+    first = min(found, key=lambda u: (u.created_at, u.seq), default=None)
+    gives = Decimal(str((first.meta_data or {}).get("gives_back", "0"))) if first else 0
+    packs = await _wallet_group(item.tenant_id, wallet_key(reversal, item.entry))
+    wallet = sum((p.bundles[0].quota for p in packs), Decimal(0))
+    return Decimal(gives) + wallet + Decimal(item.plan.get("already_restored", "0"))
+
+
+async def selfcheck(tenant_id: str | None) -> dict[str, dict]:
+    """
+    Per user: coins restored (from the database) == coins refunded and missing
+    minus coins deliberately left for the owner (``manual_credit``, owner
+    decisions, resolved or not). Only finished items count. ``ok`` is false for
+    any user where it does not hold.
+    """
+    query: dict = {"state": DONE}
+    if tenant_id:
+        query["tenant_id"] = tenant_id
+    users: dict[str, dict[str, Decimal]] = {}
+    for item in await RefundRepairItem.find(query).sort([("key", 1)]).to_list():
+        reversal = await Usage.find_one({"uid": item.reversal})
+        if reversal is None:
+            continue
+        expected = Decimal(item.plan.get("missing", "0")) - sum(
+            _owed(item.plan).values(), Decimal(0)
+        )
+        user = _pseudonym("u", item.tenant_id, item.user_id)
+        total = users.setdefault(user, {"restored": Decimal(0), "expected": Decimal(0)})
+        total["restored"] += await _delivered(item, reversal)
+        total["expected"] += expected
+    return {
+        user: {
+            "restored": str(t["restored"]),
+            "expected": str(t["expected"]),
+            "ok": t["restored"] == t["expected"],
+        }
+        for user, t in users.items()
+    }
+
+
+async def resolve(*, tenant_id: str | None, item_ref: str, note: str) -> int:
+    """
+    The owner has dealt with an obligation (credited it by hand, or decided the
+    gift was the compensation): mark the item resolved so it stops being
+    reported. ``item_ref`` is the ``item`` pseudonym printed in the rows. Writes
+    only the marker. Returns how many markers were resolved.
+    """
+    query: dict = {"plan.owed_open": True}
+    if tenant_id:
+        query["tenant_id"] = tenant_id
+    resolved = 0
+    for item in await RefundRepairItem.find(query).to_list():
+        ref = _pseudonym("i", item.tenant_id, f"{item.reversal}:{item.entry}")
+        if ref == item_ref:
+            item.plan = {
+                **item.plan,
+                "owed_open": False,
+                "resolved": {"note": note, "at": datetime.now().isoformat()},
+            }
+            await item.save()
+            resolved += 1
+    return resolved
+
+
+async def _require_cleared(ids: list[str]) -> None:
+    """Clear these balances from Redis (the live cancel's helper) or stop the item."""
+    if not await clear_cache_for(ids):
+        raise RepairCacheError
+
+
+class RepairCacheError(RuntimeError):
+    """Redis could not be cleared: the item stays unfinished (never hidden)."""
+
+
+async def _check_before(apply: bool, tenant_id: str | None) -> dict | None:
+    """The mandatory self-check before an apply: a past mistake stops the run."""
+    if not apply:
+        return None
+    before = await selfcheck(tenant_id)
+    return {"before": before, "ok": all(v["ok"] for v in before.values())}
+
+
+async def _check_after(check: dict, tenant_id: str | None) -> dict:
+    after = await selfcheck(tenant_id)
+    return {
+        **check,
+        "after": after,
+        "ok": check["ok"] and all(v["ok"] for v in after.values()),
     }
 
 
@@ -1107,17 +1285,24 @@ async def run(
     emit = emit or _print_line
     run_id = uuid.uuid4().hex
     since = (now or datetime.now()) - timedelta(days=days)
+    check = await _check_before(apply, tenant_id)
+    if check is not None and not check["ok"]:
+        summary = {"mode": "apply", "tenant_id": tenant_id, "totals": {}}
+        summary["selfcheck"] = {**check, "after": None, "refused": True}
+        emit({"selfcheck": summary["selfcheck"]})
+        return summary
     query = _window_query(since, tenant_id)
     summary: dict = {"mode": "apply" if apply else "dry_run", "tenant_id": tenant_id}
     totals: dict[str, dict[str, object]] = {}
     seen: set[tuple[str, str]] = set()
 
+    owed: dict[str, Decimal] = {}
+
     async def handle(reversal: Usage, consumption: UsageConsumption) -> None:
         seen.add((reversal.uid, consumption.enrollment_id))
-        row = await assess(reversal, consumption)
-        if apply and row["action"] in {REPAIR, RESUME}:
-            row = await _apply(reversal, consumption.enrollment_id, run_id)
+        row = await _act(apply, reversal, consumption, run_id)
         _count(totals, row)
+        _add_owed(owed, row)
         emit(_present(row, show_ids=show_ids))
 
     found = await Usage.find(query).sort([("created_at", 1), ("uid", 1)]).to_list()
@@ -1136,13 +1321,14 @@ async def run(
     summary["totals"] = {
         k: {"count": v["count"], "coins": str(v["coins"])} for k, v in totals.items()
     }
+    summary["owed"] = {k: str(v) for k, v in sorted(owed.items())}
     emit({"summary": summary})
-    summary = {
-        **summary,
-        "run": {"run_id": run_id, "mode": summary["mode"], "since": since.isoformat()},
-    }
+    run_info = {"run_id": run_id, "mode": summary["mode"], "since": since.isoformat()}
+    summary = {**summary, "run": run_info}
     if apply:
-        emit({"run": summary["run"]})
+        summary["selfcheck"] = await _check_after(check, tenant_id)
+        emit({"selfcheck": summary["selfcheck"]})
+        emit({"run": run_info})
     return summary
 
 
@@ -1163,6 +1349,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="pin the clock (ISO time) so a review run can be repeated exactly",
     )
     parser.add_argument(
+        "--resolve",
+        metavar="ITEM",
+        help="mark the obligation of this item (the 'item' value of a row) resolved",
+    )
+    parser.add_argument("--note", help="what the owner did (needed with --resolve)")
+    parser.add_argument(
         "--show-ids",
         action="store_true",
         help="print raw reversal/charge/entry/invoice ids (default: pseudonyms)",
@@ -1170,8 +1362,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _main_resolve(args: argparse.Namespace) -> int:
+    if not args.note:
+        sys.stderr.write("--resolve needs --note: say what was done\n")
+        return 2
+
+    async def _go() -> int:
+        from fastapi_mongo_base.core.db import init_mongo_db
+
+        from server.config import Settings
+
+        await init_mongo_db(Settings())
+        return await resolve(
+            tenant_id=args.tenant, item_ref=args.resolve, note=args.note
+        )
+
+    count = asyncio.run(_go())
+    sys.stdout.write(json.dumps({"resolved": count}) + "\n")
+    return 0 if count else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.resolve:
+        return _main_resolve(args)
     if args.apply and not args.invoices_paused:
         sys.stderr.write(
             "--apply needs --invoices-paused: pause and drain invoice runs first\n"
@@ -1205,8 +1419,12 @@ def exit_code(summary: dict) -> int:
        or items unverified, unfinished or not repairable (look at the rows).
     3: all automatic work is done, but coins are still owed for items that were
        deliberately NOT repaired (``DELIBERATE``): the owner decides.
+    4: the built-in self-check failed (restored != refunded - deliberately
+       skipped, per user): stop and look.
     0: nothing is owed (so exit 0 always means there is nothing left to do).
     """
+    if (summary.get("selfcheck") or {}).get("ok") is False:
+        return 4
     totals = summary["totals"]
     pending = (
         "repaired_unverified" in totals
@@ -1215,7 +1433,8 @@ def exit_code(summary: dict) -> int:
     )
     if pending:
         return 1
-    return 3 if any(k in DELIBERATE for k in totals) else 0
+    owes = any(k in DELIBERATE for k in totals) or bool(summary.get("owed"))
+    return 3 if owes else 0
 
 
 if __name__ == "__main__":

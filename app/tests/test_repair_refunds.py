@@ -89,7 +89,9 @@ async def _run(tenant_id: str, *, apply: bool = False) -> tuple[list[dict], dict
         show_ids=True,
         emit=rows.append,
     )
-    return [r for r in rows if "summary" not in r and "run" not in r], summary
+    return [
+        r for r in rows if not ({"summary", "run", "selfcheck"} & set(r))
+    ], summary
 
 
 @pytest.mark.asyncio
@@ -217,7 +219,10 @@ async def test_an_old_double_credit_is_reported_not_hidden(tenant: str) -> None:
 async def test_a_stale_cached_leftover_is_reported_as_unverified(
     tenant: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A failed cache write must not pass the read-back check."""
+    """
+    A stale cache entry is cleared by the repair (the live cancel's protocol);
+    when Redis cannot be cleared the item stays unverified, never "done".
+    """
     from apps.enrollment import leftover_cache
 
     usage = await _charge(tenant, "4.5", 95309)
@@ -227,16 +232,19 @@ async def test_a_stale_cached_leftover_is_reported_as_unverified(
         await Enrollment.find_one({"uid": entry_id})
     ])  # the old leftover is now cached
 
-    async def failing_write(entries: dict) -> None:
-        await asyncio.sleep(0)  # the write is lost, like a Redis error
+    async def cannot_clear(ids: list[str]) -> bool:
+        await asyncio.sleep(0)
+        return False  # Redis is unreachable
 
-    monkeypatch.setattr(leftover_cache, "set_many", failing_write)
-
-    rows, summary = await _run(tenant, apply=True)
+    with monkeypatch.context() as m:
+        m.setattr(leftover_cache, "invalidate", cannot_clear)
+        rows, summary = await _run(tenant, apply=True)
 
     [row] = [r for r in rows if r["charge"] == usage.uid]
     assert (row["applied"], row["verified"]) == (True, False)
     assert summary["totals"]["repaired_unverified"]["count"] == 1
+    _, again = await _run(tenant, apply=True)  # Redis is back: finished and clean
+    assert "repaired_unverified" not in again["totals"]
 
 
 # ---- the owner's three rules, applied to old refunds
