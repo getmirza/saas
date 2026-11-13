@@ -1,4 +1,5 @@
 from datetime import datetime
+from decimal import Decimal
 
 from fastapi import Request
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
@@ -9,6 +10,7 @@ from usso import UserData
 
 from apps.config.models import Configuration
 from apps.enrollment.models import Enrollment
+from apps.enrollment.schemas import Bundle
 from utils.access import own_ids, require_own_or_scope, require_scope
 from utils.not_found import NotFoundIs404Mixin
 
@@ -17,6 +19,28 @@ from .actor import usage_actor
 from .models import Usage
 from .schemas import UsageConsumption, UsageCreateSchema, UsageSchema
 from .services import record_usage
+
+
+def give_back(
+    leftover: list[Bundle], granted: list[Bundle], asset: str, amount: Decimal
+) -> list[Bundle]:
+    """
+    Return ``amount`` of ``asset`` to an enrollment's leftover bundles.
+
+    A usage draws from the first bundle of the asset (``use_enrollment_quota``),
+    so only that bundle gets the amount back. When the usage emptied the entry,
+    the asset has no bundle left: a credit (borrowed) entry stores ``[]``, and a
+    bundle drained below the amount is dropped. The bundle is then put back,
+    shaped like the granted one, holding just ``amount``; otherwise the
+    reversal is saved but the balance and the debt do not change.
+    """
+    leftover = [bundle.model_copy() for bundle in leftover]
+    for bundle in leftover:
+        if bundle.asset == asset:
+            bundle.quota += amount
+            return leftover
+    shape = next((b for b in granted if b.asset == asset), Bundle(asset=asset, quota=0))
+    return [*leftover, shape.model_copy(update={"quota": amount})]
 
 
 class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
@@ -265,15 +289,16 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             enrollment = enrollments_by_id.get(consumption.enrollment_id)
             if not enrollment:
                 continue
-            leftover_bundles = await enrollment.get_leftover_bundles()
-            for bundle in leftover_bundles:
-                if bundle.asset == item.asset:
-                    bundle.quota += consumption.amount
+            leftover_bundles = give_back(
+                await enrollment.get_leftover_bundles(),
+                enrollment.bundles,
+                item.asset,
+                consumption.amount,
+            )
             new_consumption = UsageConsumption(
                 enrollment_id=enrollment.uid,
                 amount=-consumption.amount,
                 leftover_bundles=leftover_bundles,
-                # TODO check if the leftover bundles are correct
             )
             cancel_consumptions.append(new_consumption)
 

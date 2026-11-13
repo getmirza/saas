@@ -1,0 +1,234 @@
+"""
+Cancelling a usage gives the coins back, also when the entry it drew from is empty.
+
+Before (saas 0.1.19): the reversal added the amount only to a bundle that was
+still in the enrollment's leftover. An entry the usage emptied has no such
+bundle: a per-usage credit (borrowed) entry stores ``[]``, and a pack drained
+below the amount is dropped. The reversal was saved, but the balance and the
+debt stayed the same (Trello card 58, refund of 0.022 coins on 2026-11-13).
+"""
+
+import asyncio
+from collections.abc import AsyncGenerator
+from datetime import datetime, timedelta
+from decimal import Decimal
+
+import httpx
+import pytest
+
+from apps.config.models import Configuration
+from apps.enrollment.billing_snapshot import build_billing_snapshot
+from apps.enrollment.models import Enrollment
+from apps.enrollment.schemas import AcquisitionType, Bundle
+from apps.usage.models import Usage
+from apps.usage.services import create_usage
+from tests.conftest import uid
+from tests.constants import StaticData
+
+USER = uid(95001)
+
+
+async def _clean(tenant_id: str) -> None:
+    for usage in await Usage.find({"tenant_id": tenant_id, "user_id": USER}).to_list():
+        await usage.delete()
+    for item in await Enrollment.find({
+        "tenant_id": tenant_id,
+        "user_id": USER,
+    }).to_list():
+        await item.delete()
+
+
+@pytest.fixture
+async def tenant(constants: StaticData) -> AsyncGenerator[str]:
+    tenant_id = constants.tenant_id_1
+    config = await Configuration.get_config(tenant_id) or Configuration(
+        tenant_id=tenant_id
+    )
+    config.billing_mode = "postpaid"
+    config.default_credit_limit = Decimal(100)
+    config.default_borrow_period = 30
+    await config.save()
+    await _clean(tenant_id)
+    yield tenant_id
+    await _clean(tenant_id)
+
+
+async def _pack(
+    tenant_id: str,
+    quota: str,
+    kind: AcquisitionType = AcquisitionType.gifted,
+    bundles: list[Bundle] | None = None,
+    **fields: object,
+) -> Enrollment:
+    pack = Enrollment(
+        tenant_id=tenant_id,
+        user_id=USER,
+        status="active",
+        acquisition_type=kind,
+        price=Decimal(0),
+        start_at=datetime.now() - timedelta(minutes=5),
+        bundles=bundles or [Bundle(asset="coin", quota=Decimal(quota))],
+        **fields,
+    )
+    await pack.save()
+    return pack
+
+
+async def _charge(tenant_id: str, amount: str, key: int, **kwargs: object) -> Usage:
+    usage = await create_usage(
+        tenant_id=tenant_id,
+        user_id=USER,
+        asset="coin",
+        amount=Decimal(amount),
+        borrow=True,
+        idempotency_key=uid(key),
+        **kwargs,
+    )
+    await usage.save()
+    return usage
+
+
+async def _snapshot(tenant_id: str) -> tuple[Decimal, Decimal, Decimal]:
+    """(prepaid leftover, outstanding debt, available) as the product reads it."""
+    snap = await build_billing_snapshot(tenant_id=tenant_id, asset="coin", user_id=USER)
+    return snap.leftover, snap.outstanding_debt, snap.available
+
+
+async def _cancel(client: httpx.AsyncClient, usage: Usage) -> dict:
+    response = await client.post(f"/usages/{usage.uid}/cancel")
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+@pytest.mark.asyncio
+async def test_cancel_of_a_credit_charge_clears_its_debt(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    """The reported case: 0.022 coins on credit, refunded, debt must go back to 0."""
+    before = await _snapshot(tenant)
+    usage = await _charge(tenant, "0.022", 95101)
+    assert await _snapshot(tenant) == (
+        before[0],
+        before[1] + Decimal("0.022"),
+        before[2] - Decimal("0.022"),
+    )
+
+    await _cancel(authenticated_client, usage)
+
+    assert await _snapshot(tenant) == before
+
+
+@pytest.mark.asyncio
+async def test_cancel_gives_back_a_pack_the_usage_emptied(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    """A pack drained below the amount is dropped from leftovers; it comes back."""
+    await _pack(tenant, "5")
+    before = await _snapshot(tenant)
+    usage = await _charge(tenant, "8", 95102)  # 5 from the pack, 3 on credit
+    assert await _snapshot(tenant) == (Decimal(0), Decimal(3), Decimal(97))
+
+    await _cancel(authenticated_client, usage)
+
+    assert await _snapshot(tenant) == before == (Decimal(5), Decimal(0), Decimal(105))
+
+
+@pytest.mark.asyncio
+async def test_cancel_of_a_partly_used_pack_adds_the_amount_back(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    await _pack(tenant, "53.405338")
+    usage = await _charge(tenant, "0.022", 95103)
+    assert (await _snapshot(tenant))[0] == Decimal("53.383338")
+
+    await _cancel(authenticated_client, usage)
+
+    assert (await _snapshot(tenant))[0] == Decimal("53.405338")
+
+
+@pytest.mark.asyncio
+async def test_cancel_across_trial_purchased_gifted_and_credit(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    """One usage over four entries: each gets back exactly what it gave."""
+    await _pack(tenant, "1", AcquisitionType.trial)
+    await _pack(tenant, "2", AcquisitionType.purchased)
+    await _pack(tenant, "3", AcquisitionType.gifted)
+    before = await _snapshot(tenant)
+    usage = await _charge(tenant, "10.5", 95104, meta_data={"service": "transcribe"})
+    kinds = {
+        (await Enrollment.find_one({"uid": c.enrollment_id})).acquisition_type: c.amount
+        for c in usage.consumptions
+    }
+    assert kinds[AcquisitionType.borrowed] == Decimal("4.5")
+    assert await _snapshot(tenant) == (Decimal(0), Decimal("4.5"), Decimal("95.5"))
+
+    reversal = await _cancel(authenticated_client, usage)
+
+    assert len(reversal["consumptions"]) == 4
+    assert await _snapshot(tenant) == before
+
+
+@pytest.mark.asyncio
+async def test_cancelling_twice_or_at_once_gives_back_only_once(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    await _pack(tenant, "1")
+    before = await _snapshot(tenant)
+    usage = await _charge(tenant, "1.25", 95105)
+
+    first, second = await asyncio.gather(
+        authenticated_client.post(f"/usages/{usage.uid}/cancel"),
+        authenticated_client.post(f"/usages/{usage.uid}/cancel"),
+    )
+    again = await _cancel(authenticated_client, usage)
+
+    assert first.status_code == second.status_code == 200
+    assert first.json()["uid"] == second.json()["uid"] == again["uid"]
+    assert await Usage.find({"idempotency_key": f"cancel:{usage.uid}"}).count() == 1
+    assert await _snapshot(tenant) == before
+
+
+@pytest.mark.asyncio
+async def test_cancel_credits_only_the_bundle_the_usage_drew_from(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    """A pack with two coin bundles: a usage draws from the first only."""
+    await _pack(
+        tenant,
+        "0",
+        bundles=[
+            Bundle(asset="coin", quota=Decimal(4)),
+            Bundle(asset="coin", quota=Decimal(6)),
+        ],
+    )
+    usage = await _charge(tenant, "3", 95106)
+    assert (await _snapshot(tenant))[0] == Decimal(7)
+
+    await _cancel(authenticated_client, usage)
+
+    assert (await _snapshot(tenant))[0] == Decimal(10)
+
+
+@pytest.mark.asyncio
+async def test_cancel_returns_coins_to_the_pack_even_after_it_expired(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    """
+    Coins go back to the pack they came from. An expired pack stays unusable.
+
+    The reversal records them (so the refund is visible and auditable); they
+    are not moved to another pack.
+    """
+    pack = await _pack(tenant, "2", expire_at=datetime.now() + timedelta(hours=1))
+    usage = await _charge(tenant, "2", 95107)
+    await pack.set({"expire_at": datetime.now() - timedelta(minutes=1)})
+
+    reversal = await _cancel(authenticated_client, usage)
+
+    returned = reversal["consumptions"][0]
+    assert returned["enrollment_id"] == pack.uid
+    assert [Decimal(str(b["quota"])) for b in returned["leftover_bundles"]] == [
+        Decimal(2)
+    ]
+    assert (await _snapshot(tenant))[0] == Decimal(0)
