@@ -126,10 +126,11 @@ The operator confirms, by passing --invoices-paused, that ALL of these are true
   3. The dry run was read and the owner approved its totals.
 Limit: the per-scope usage lock is a 15 s lease without renewal (known weakness,
 Trello card 61); a very slow step could overlap an invoice run, hence the pause.
-Exit codes: exit 1 = unfinished or unresolved items, run again and read the
-rows; exit 3 = the automatic repair is finished but coins are STILL OWED for
-items listed as owner_decision (invoiced, gift-settled), the owner must decide;
-exit 0 = nothing is owed.
+Exit codes: exit 1 = work pending (a dry run lists repairs to do) or items
+unfinished or unresolved: run again and read the rows; exit 3 = the automatic
+repair is finished but coins are STILL OWED for items listed as owner_decision
+(invoiced, gift-settled, unknown), the owner must decide; exit 0 = nothing is
+owed.
 ================================================================================
 """
 
@@ -246,15 +247,27 @@ async def _assess_expired(
     }
 
 
-async def _settled_by(entry: Enrollment) -> str:
-    """
-    How a credit entry was paid, inferred from the owner's records.
+def _owner_reason(settled_by: str | None) -> str:
+    """Why the part settled this way is for the owner (a row's ``why`` suffix)."""
+    if settled_by and "gift" in settled_by:
+        return "gift_settled"
+    if settled_by == "unknown":
+        return "settled_unknown"
+    return "zero_debt_settled"
 
-    ``zero_debt``: nothing was recorded as paid on it. ``gift``: a gift pack
-    settled debt after the entry was created (free coins, not money), and no
-    payment is recorded. ``payment+gift``: both exist, so the money part cannot
-    be told apart. ``payment``: money (no gift evidence). It is per owner, not
-    per entry: the entries carry no source of their settlement.
+
+async def _settled_by(entry: Enrollment, asset: str) -> str:
+    """
+    How a credit entry was paid, inferred from the owner's records of ``asset``.
+
+    ``payment``: a payment record with settled debt exists (money). ``gift``: a
+    gift pack settled debt after the entry was created (free coins, not money)
+    and no payment is recorded. ``payment+gift``: both exist, so the money part
+    cannot be told apart. ``zero_debt``: nothing was recorded as paid on the
+    entry. ``unknown``: debt was settled but there is no gift and no payment
+    record to show by what (for example a deleted gift pack). Only ``payment``
+    is treated as money. It is per owner, not per entry: the entries carry no
+    source of their settlement.
     """
     settled = Decimal(str((entry.meta_data or {}).get("settled_debt", "0")))
     if settled <= 0:
@@ -267,46 +280,38 @@ async def _settled_by(entry: Enrollment) -> str:
         **scope,
         "acquisition_type": AcquisitionType.gifted,
         "meta_data.gift_settlement": True,
+        "meta_data.settlement_asset": asset,
         "created_at": since,
     }).to_list()
     gift = any(
         Decimal(str((g.meta_data or {}).get("settled_debt", "0"))) > 0 for g in gifts
     )
-    payments = await PaymentRecord.find({**scope, "created_at": since}).to_list()
+    payments = await PaymentRecord.find({
+        **scope,
+        "asset": asset,
+        "created_at": since,
+    }).to_list()
     paid = any(p.settled_debt > 0 for p in payments)
     if gift and paid:
         return "payment+gift"
-    return "gift" if gift else "payment"
+    if gift:
+        return "gift"
+    return "payment" if paid else "unknown"
 
 
 def _decide_kind(
     row: dict, entry: Enrollment, asset: str, after: list[Bundle], missing: Decimal
 ) -> str:
-    """Pick the rule for ``missing`` coins and fill the row's plan (module doc)."""
-    credit = entry.acquisition_type == AcquisitionType.borrowed
-    kind = CLEAR_DEBT
-    if credit and entry.paid_at:
-        # Rule 2: already paid, the coins go to the wallet.
-        kind = WALLET
-        row["wallet_coins"] = str(missing)
-        if entry.invoice_id:
-            # Rule 2 wins: a paid charge goes to the wallet. Its invoice stays.
-            row["note"] = "paid, invoiced: invoice untouched"
-    else:
-        corrected, unreturned = give_back(after, entry, asset, missing)
-        row |= {
-            "gives_back": str(missing - unreturned),
-            "leftover_after_repair": str(_quota(corrected, asset)),
-            "_corrected": _bundles_json(corrected),
-        }
-        if unreturned > 0 and credit:
-            row["wallet_coins"] = str(unreturned)  # the paid part (rule 2)
-        elif unreturned > 0:
-            row["not_given_back"] = {"amount": str(unreturned), "reason": "paid"}
-        if credit and missing == unreturned:
-            kind = WALLET
-    row |= {"action": REPAIR, "kind": kind}
-    return kind
+    """The plan for a refund missing on a PACK: its coins go back on top of it."""
+    corrected, unreturned = give_back(after, entry, asset, missing)
+    row |= {
+        "gives_back": str(missing - unreturned),
+        "leftover_after_repair": str(_quota(corrected, asset)),
+        "_corrected": _bundles_json(corrected),
+        "action": REPAIR,
+        "kind": CLEAR_DEBT,
+    }
+    return CLEAR_DEBT
 
 
 def _base_row(reversal: Usage, consumption: UsageConsumption) -> dict:
@@ -369,39 +374,56 @@ async def _assess_credit(
     missing: Decimal,
     *,
     check_done: bool,
-) -> dict | None:
+) -> dict:
     """
-    Rules for a credit entry that decide before the general ones; ``None`` if
-    none applies. Money-paid goes to the wallet, gift-settled and zero-debt
-    entries are for the owner, an invoiced one is split like the live cancel
-    (paid part to the wallet, only the unpaid part left for a manual credit).
+    The plan for a refund missing on a credit entry, split the way the live
+    cancel splits it.
+
+    * The UNPAID part clears the debt (``clear_debt``), always, unless the
+      entry is on an issued invoice: then it is left for a manual credit.
+    * The SETTLED part (what the user paid) goes to the wallet only when money
+      paid it; a gift, no record at all or a mix of both is an owner decision.
+    The row reports ``debt_cleared``, ``wallet_auto``, ``wallet_owner_decision``
+    and ``manual_credit``.
     """
-    settled = Decimal(str((entry.meta_data or {}).get("settled_debt", "0")))
-    if entry.paid_at or settled > 0:
-        row["settled_by"] = await _settled_by(entry)
-        if row["settled_by"] != "payment":
-            why = "gift_settled" if "gift" in row["settled_by"] else "zero_debt_settled"
-            return {**row, "action": "owner_decision", "why": why}
-    if not entry.invoice_id or entry.paid_at:
-        return None
-    _, paid = give_back(after, entry, reversal.asset, missing)
-    if paid <= 0:
-        return {
-            **row,
-            "action": "owner_decision",
-            "why": "invoiced",
-            "invoice_id": entry.invoice_id,
+    asset = reversal.asset
+    corrected, settled_part = give_back(after, entry, asset, missing)
+    unpaid = missing - settled_part
+    invoiced = bool(entry.invoice_id) and not entry.paid_at
+    by = None
+    if settled_part > 0:
+        by = await _settled_by(entry, asset)
+        row["settled_by"] = by
+    wallet_auto = settled_part if by == "payment" else Decimal(0)
+    owner_part = settled_part - wallet_auto
+    cleared = Decimal(0) if invoiced else unpaid
+    manual = unpaid if invoiced else Decimal(0)
+    row |= {"debt_cleared": str(cleared), "wallet_auto": str(wallet_auto)}
+    if owner_part > 0:
+        row |= {
+            "wallet_owner_decision": str(owner_part),
+            "owner_reason": _owner_reason(by),
         }
-    row |= {
-        "action": REPAIR,
-        "kind": WALLET,
-        "wallet_coins": str(paid),
-        "manual_credit": str(missing - paid),
-        "invoice_id": entry.invoice_id,
-        "note": "partly paid, invoiced: paid part to the wallet, "
-        "the rest for a manual credit",
-    }
-    if check_done and await _done(WALLET, reversal, entry.uid, paid):
+    if manual > 0:
+        row |= {"manual_credit": str(manual), "invoice_id": entry.invoice_id}
+    if cleared <= 0 and wallet_auto <= 0:
+        why = "invoiced" if manual > 0 else _owner_reason(by)
+        return {**row, "action": "owner_decision", "why": why}
+    kind = CLEAR_DEBT if cleared > 0 else WALLET
+    if cleared > 0:
+        row |= {
+            "gives_back": str(cleared),
+            "leftover_after_repair": str(_quota(corrected, asset)),
+            "_corrected": _bundles_json(corrected),
+        }
+    if wallet_auto > 0:
+        row["wallet_coins"] = str(wallet_auto)
+    if entry.paid_at and entry.invoice_id:
+        row["note"] = "paid, invoiced: invoice untouched"
+    elif manual > 0:
+        row["note"] = "invoiced: the unpaid part is left for a manual credit"
+    row |= {"action": REPAIR, "kind": kind}
+    if check_done and await _done(kind, reversal, entry.uid, wallet_auto):
         return {**row, "action": OK, "why": "already_repaired"}
     return row
 
@@ -458,21 +480,18 @@ async def _assess_new(
         decided = await _assess_credit(
             row, entry, reversal, after, missing, check_done=check_done
         )
-        if decided is not None:
+        if decided["action"] != REPAIR or decided["kind"] != CLEAR_DEBT:
             return decided
+        # A credit entry is per usage; a later usage on it would have built on
+        # the reversal's leftover. (A pack is corrected on top of its balance.)
+        if order[0] != reversal.uid:
+            return {**decided, "action": "owner_decision", "why": "reversal_not_latest"}
+        return decided
     kind = _decide_kind(row, entry, reversal.asset, after, missing)
     if check_done and await _done(
         kind, reversal, entry_id, Decimal(row.get("wallet_coins", "0"))
     ):
         return {**row, "action": OK, "why": "already_repaired"}
-    if kind == CLEAR_DEBT and credit and order[0] != reversal.uid:
-        # A credit entry is per usage; a later usage on it would have built on
-        # the reversal's leftover. (A pack is corrected on top of its balance.)
-        return {
-            **row,
-            "action": "owner_decision",
-            "why": "reversal_not_latest",
-        }
     return row
 
 
@@ -631,19 +650,31 @@ async def _grant_wallet(
 ) -> None:
     """
     The paid part of the refund goes to the wallet: whatever the correction did
-    not restore on the entry, measured now (never from the plan).
+    not restore on the entry, measured now (never from the plan) and only if
+    money paid it. A part settled by a gift (or with no record of how) is left
+    for the owner and reported as ``wallet_owner_decision``.
     """
     if entry.acquisition_type != AcquisitionType.borrowed:
         return
-    missing = Decimal(item.plan["missing"])
-    due = (
-        Decimal(item.plan["wallet_coins"])
-        if item.kind == WALLET
-        else missing - await _given_back(item, fresh)
-        if item.kind == CLEAR_DEBT
-        else Decimal(0)
-    )
-    item.plan = {**item.plan, "wallet_due": str(due)}
+    plan = dict(item.plan)
+    missing = Decimal(plan["missing"])
+    if item.kind == WALLET:
+        due = Decimal(plan["wallet_coins"])
+    elif item.kind == CLEAR_DEBT:
+        due = missing - await _given_back(item, fresh)
+    else:
+        due = Decimal(0)
+    if due > 0 and item.kind == CLEAR_DEBT:
+        by = await _settled_by(entry, fresh.asset)
+        plan["settled_by"] = by
+        if by != "payment":
+            plan |= {
+                "wallet_owner_decision": str(due),
+                "owner_reason": _owner_reason(by),
+            }
+            due = Decimal(0)
+    plan["wallet_due"] = str(due)
+    item.plan = plan
     if due > 0:
         await grant_wallet_coins(
             tenant_id=fresh.tenant_id,
@@ -655,6 +686,18 @@ async def _grant_wallet(
             key=wallet_key(fresh, item.entry),
             meta_data={"charge": fresh.uid, "entry": item.entry},
         )
+
+
+async def _taken_from(tenant_id: str, pack_id: str, *, except_key: str) -> Decimal:
+    """Coins other items already moved off this dead pack."""
+    others = await RefundRepairItem.find({
+        "tenant_id": tenant_id,
+        "plan.moved_from": pack_id,
+    }).to_list()
+    return sum(
+        (Decimal(i.plan["moved_amount"]) for i in others if i.key != except_key),
+        Decimal(0),
+    )
 
 
 async def _reselect(
@@ -673,9 +716,14 @@ async def _reselect(
     written = _is_ours(await _find_usage(fresh.tenant_id, plan["usage_key"]))
     if written:
         holder = await Enrollment.find_one({"uid": plan.get("holder") or item.entry})
-        remaining = _quota(await _leftover_db(holder), fresh.asset)
+        # The dead pack's balance is shared by every item that credited it, and
+        # a move writes nothing to it: coins other items already took are not
+        # there to take again.
+        taken = await _taken_from(fresh.tenant_id, holder.uid, except_key=item.key)
+        remaining = _quota(await _leftover_db(holder), fresh.asset) - taken
         move = min(Decimal(plan.get("credited", "0")), remaining)
         plan["credit_amount"] = str(max(move, Decimal(0)))
+        plan |= {"moved_from": holder.uid, "moved_amount": plan["credit_amount"]}
     else:
         plan.pop("credit_amount", None)
     plan["attempt"] = plan.get("attempt", 0) + 1
@@ -935,6 +983,7 @@ DELIBERATE = {
     "owner_decision:invoiced",
     "owner_decision:gift_settled",
     "owner_decision:zero_debt_settled",
+    "owner_decision:settled_unknown",
     "manual_credit",
 }
 
@@ -967,6 +1016,13 @@ def _count(totals: dict, row: dict) -> None:
     if row.get("manual_credit"):
         # Repaired in part: the rest is still owed (manual credit).
         buckets.append(("manual_credit", Decimal(row["manual_credit"])))
+    if row.get("wallet_owner_decision"):
+        # Repaired in part: the settled part waits for the owner.
+        reason = row.get("owner_reason", "zero_debt_settled")
+        buckets.append((
+            f"owner_decision:{reason}",
+            Decimal(row["wallet_owner_decision"]),
+        ))
     for key, coins in buckets:
         bucket = totals.setdefault(key, {"count": 0, "coins": Decimal(0)})
         bucket["count"] += 1
@@ -1115,18 +1171,19 @@ def main(argv: list[str] | None = None) -> int:
 
 def exit_code(summary: dict) -> int:
     """
-    1: something is unverified, unfinished or unresolved (run again / look).
+    1: work is pending or unresolved: a DRY RUN that lists repairs still to do,
+       or items unverified, unfinished or not repairable (look at the rows).
     3: all automatic work is done, but coins are still owed for items that were
        deliberately NOT repaired (``DELIBERATE``): the owner decides.
-    0: nothing is owed.
+    0: nothing is owed (so exit 0 always means there is nothing left to do).
     """
     totals = summary["totals"]
-    unfinished = (
+    pending = (
         "repaired_unverified" in totals
-        or any(k.startswith("resume") for k in totals)
+        or any(k.startswith(("resume", "repair:")) for k in totals)
         or any(k.startswith("owner_decision") and k not in DELIBERATE for k in totals)
     )
-    if unfinished:
+    if pending:
         return 1
     return 3 if any(k in DELIBERATE for k in totals) else 0
 
