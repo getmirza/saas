@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime
 from decimal import Decimal
 
@@ -20,10 +21,12 @@ from .models import Usage
 from .schemas import UsageConsumption, UsageCreateSchema, UsageSchema
 from .services import record_usage
 
+logger = logging.getLogger(__name__)
+
 
 def give_back(
-    leftover: list[Bundle], granted: list[Bundle], asset: str, amount: Decimal
-) -> list[Bundle]:
+    leftover: list[Bundle], enrollment: Enrollment, asset: str, amount: Decimal
+) -> tuple[list[Bundle], Decimal]:
     """
     Return ``amount`` of ``asset`` to an enrollment's leftover bundles.
 
@@ -31,16 +34,31 @@ def give_back(
     so only that bundle gets the amount back. When the usage emptied the entry,
     the asset has no bundle left: a credit (borrowed) entry stores ``[]``, and a
     bundle drained below the amount is dropped. The bundle is then put back,
-    shaped like the granted one, holding just ``amount``; otherwise the
-    reversal is saved but the balance and the debt do not change.
+    shaped like the granted one; otherwise the reversal is saved but the
+    balance and the debt do not change.
+
+    The leftover never grows past what was granted minus what the user already
+    paid of it (``settled_debt`` on a credit entry). Coins already paid are not
+    put back on the entry, where they could be spent again without a new debt;
+    they are returned as the second value, for the caller to record.
     """
     leftover = [bundle.model_copy() for bundle in leftover]
-    for bundle in leftover:
-        if bundle.asset == asset:
-            bundle.quota += amount
-            return leftover
-    shape = next((b for b in granted if b.asset == asset), Bundle(asset=asset, quota=0))
-    return [*leftover, shape.model_copy(update={"quota": amount})]
+    granted = sum((b.quota for b in enrollment.bundles if b.asset == asset), Decimal(0))
+    settled = Decimal(str((enrollment.meta_data or {}).get("settled_debt", "0")))
+    current = sum((b.quota for b in leftover if b.asset == asset), Decimal(0))
+    given = min(amount, max(Decimal(0), granted - settled - current))
+    if given > 0:
+        for bundle in leftover:
+            if bundle.asset == asset:
+                bundle.quota += given
+                break
+        else:
+            shape = next(
+                (b for b in enrollment.bundles if b.asset == asset),
+                Bundle(asset=asset, quota=0),
+            )
+            leftover.append(shape.model_copy(update={"quota": given}))
+    return leftover, amount - given
 
 
 class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
@@ -278,6 +296,7 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             return existing
 
         cancel_consumptions = []
+        not_given_back: dict[str, str] = {}
         enrollment_ids = [c.enrollment_id for c in item.consumptions]
         enrollments = await Enrollment.find({
             "uid": {"$in": enrollment_ids},
@@ -289,18 +308,28 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             enrollment = enrollments_by_id.get(consumption.enrollment_id)
             if not enrollment:
                 continue
-            leftover_bundles = give_back(
+            leftover_bundles, unreturned = give_back(
                 await enrollment.get_leftover_bundles(),
-                enrollment.bundles,
+                enrollment,
                 item.asset,
                 consumption.amount,
             )
+            if unreturned > 0:
+                not_given_back[enrollment.uid] = str(unreturned)
             new_consumption = UsageConsumption(
                 enrollment_id=enrollment.uid,
                 amount=-consumption.amount,
                 leftover_bundles=leftover_bundles,
             )
             cancel_consumptions.append(new_consumption)
+
+        if not_given_back:
+            logger.warning(
+                "usage.cancel_paid_part usage=%s user=%s entries=%s",
+                item.uid,
+                item.user_id[:8],
+                not_given_back,
+            )
 
         cancel_item = Usage(
             tenant_id=user.tenant_id,
@@ -309,7 +338,13 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             asset=item.asset,
             amount=item.amount,
             variant=item.variant,
-            meta_data=item.meta_data,
+            # Coins the user had already paid for are not on any entry; the
+            # reversal names them so they can be paid back.
+            meta_data=(
+                {**(item.meta_data or {}), "refund_not_given_back": not_given_back}
+                if not_given_back
+                else item.meta_data
+            ),
             # The cancellation is recorded under whoever cancelled, not under
             # whoever sent the original usage.
             actor_type=cancelled_by[0],

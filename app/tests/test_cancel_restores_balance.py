@@ -205,9 +205,74 @@ async def test_cancel_credits_only_the_bundle_the_usage_drew_from(
     usage = await _charge(tenant, "3", 95106)
     assert (await _snapshot(tenant))[0] == Decimal(7)
 
-    await _cancel(authenticated_client, usage)
+    reversal = await _cancel(authenticated_client, usage)
 
+    bundles = reversal["consumptions"][0]["leftover_bundles"]
+    assert [Decimal(str(b["quota"])) for b in bundles] == [Decimal(4), Decimal(6)]
     assert (await _snapshot(tenant))[0] == Decimal(10)
+
+
+async def _settle(tenant: str, amount: str) -> None:
+    from apps.billing.settlement import settle_borrowed_debt
+
+    await settle_borrowed_debt(
+        tenant_id=tenant, user_id=USER, asset="coin", amount=Decimal(amount)
+    )
+
+
+@pytest.mark.asyncio
+async def test_cancel_of_a_paid_credit_charge_does_not_make_its_coins_free(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    """
+    The user already paid the debt. The coins are not put back on the entry.
+
+    Put back, they could be spent again with no new debt while the entry is
+    still open. The reversal names the paid amount so it can be returned.
+    """
+    usage = await _charge(tenant, "4.5", 95108)
+    await _settle(tenant, "4.5")
+    assert (await _snapshot(tenant))[1] == Decimal(0)
+
+    reversal = await _cancel(authenticated_client, usage)
+    again = await _charge(tenant, "4.5", 95109)
+
+    entry = usage.consumptions[0].enrollment_id
+    unpaid = reversal["meta_data"]["refund_not_given_back"]
+    assert {k: Decimal(v) for k, v in unpaid.items()} == {entry: Decimal("4.5")}
+    assert entry not in {c.enrollment_id for c in again.consumptions}
+    assert (await _snapshot(tenant))[1] == Decimal("4.5")
+
+
+@pytest.mark.asyncio
+async def test_cancel_of_a_partly_paid_credit_charge_clears_the_rest(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    usage = await _charge(tenant, "4.5", 95110)
+    await _settle(tenant, "1")
+    assert (await _snapshot(tenant))[1] == Decimal("3.5")
+
+    reversal = await _cancel(authenticated_client, usage)
+
+    entry = usage.consumptions[0].enrollment_id
+    unpaid = reversal["meta_data"]["refund_not_given_back"]
+    assert {k: Decimal(v) for k, v in unpaid.items()} == {entry: Decimal(1)}
+    assert (await _snapshot(tenant))[1] == Decimal(0)
+    # Spending again on the same coins is a new debt, never a free one.
+    again = await _charge(tenant, "3.5", 95111)
+    assert again.amount == Decimal("3.5")
+    assert (await _snapshot(tenant))[1] == Decimal("3.5")
+
+
+@pytest.mark.asyncio
+async def test_a_full_refund_leaves_the_reversal_metadata_unchanged(
+    authenticated_client: httpx.AsyncClient, tenant: str
+) -> None:
+    usage = await _charge(tenant, "0.022", 95112, meta_data={"service": "ocr"})
+
+    reversal = await _cancel(authenticated_client, usage)
+
+    assert reversal["meta_data"] == {"service": "ocr"}
 
 
 @pytest.mark.asyncio
