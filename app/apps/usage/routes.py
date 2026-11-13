@@ -22,7 +22,7 @@ from . import usage_lock
 from .actor import usage_actor
 from .models import Usage
 from .refunds import RefundConflictError, plan_reversal, refund_logger
-from .schemas import UsageCreateSchema, UsageSchema
+from .schemas import UsageCancelResponse, UsageCreateSchema, UsageSchema
 from .services import record_usage
 
 logger = logging.getLogger(__name__)
@@ -62,7 +62,7 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             "/{uid:str}/cancel",
             self.cancel_item,
             methods=["POST"],
-            response_model=self.retrieve_response_schema,
+            response_model=UsageCancelResponse,
         )
 
     async def list_items(
@@ -198,7 +198,7 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
                 workspace_id=item.workspace_id,
             )
 
-    async def cancel_item(self, request: Request, uid: str) -> Usage:
+    async def cancel_item(self, request: Request, uid: str) -> UsageCancelResponse:
         """
         Cancel a usage item.
 
@@ -271,7 +271,10 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             if source.workspace_id:
                 lock_keys.add(f"{user.tenant_id}:workspace:{source.workspace_id}")
         async with usage_lock.hold(lock_keys):
-            return await self._reverse(user, item, cancel_key, cancelled_by, lock_keys)
+            reversal, replay = await self._reverse(
+                user, item, cancel_key, cancelled_by, lock_keys
+            )
+        return cancel_response(reversal, replay=replay)
 
     @staticmethod
     async def _reverse(
@@ -280,7 +283,7 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
         cancel_key: str,
         cancelled_by: tuple[str, str],
         lock_keys: set[str] | None = None,
-    ) -> Usage:
+    ) -> tuple[Usage, bool]:
         existing = await Usage.find_one({
             "tenant_id": user.tenant_id,
             "idempotency_key": cancel_key,
@@ -290,7 +293,7 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             # A crash after the reversal was saved but before the cache was
             # settled is repaired here by clearing (never by writing a value).
             await _clear_or_fail(existing)
-            return existing
+            return existing, True
 
         try:
             plan = await plan_reversal(
@@ -346,10 +349,10 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             })
             if existing:
                 await _clear_or_fail(existing)
-                return existing
+                return existing, True
             raise
         await _clear_or_fail(cancel_item)
-        return cancel_item
+        return cancel_item, False
 
 
 class CacheUnavailableError(BaseHTTPException):
@@ -388,6 +391,25 @@ async def _clear_or_fail(reversal: Usage) -> None:
     """
     if not await leftover_cache.invalidate(list(reversal.leftover_cache_entries())):
         raise _cache_unavailable()
+
+
+def cancel_response(reversal: Usage, *, replay: bool) -> UsageCancelResponse:
+    """
+    The cancel success body: the reversal plus the refund contract (version 1).
+
+    The contract is stored on the reversal when it is created, so a replay
+    returns the same numbers with ``outcome`` ``replay`` and ``replay_of`` the
+    first outcome. A reversal saved before the contract existed has no result:
+    the contract fields are null (a consumer keeps such a refund pending).
+    """
+    body = reversal.model_dump()
+    result = (reversal.meta_data or {}).get("refund_result")
+    if result:
+        contract = dict(result)
+        if replay:
+            contract |= {"outcome": "replay", "replay_of": result["outcome"]}
+        body |= contract
+    return UsageCancelResponse.model_validate(body)
 
 
 router = UsageRouter().router
