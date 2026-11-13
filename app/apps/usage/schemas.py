@@ -3,7 +3,7 @@ from typing import Self
 
 from fastapi_mongo_base.schemas import TenantUserEntitySchema
 from fastapi_mongo_base.utils.bsontools import decimal_amount
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, field_validator, model_validator
 
 from apps.enrollment.schemas import Bundle
 
@@ -79,20 +79,3 @@ class UsageSchema(TenantUserEntitySchema):
     @classmethod
     def validate_amount(cls, value: Decimal) -> Decimal:
         return decimal_amount(value)
-
-
-class RefundRepairItemSchema(TenantUserEntitySchema):
-    """
-    The persisted state of one repair item (``apps.usage.repair_refunds``).
-
-    One per (reversal, entry), unique by ``key``. States: planned -> closed ->
-    corrected -> done, or unverified. After the first write every decision
-    comes from this record, never from paid_at, leftovers or debt.
-    """
-
-    key: str
-    reversal: str
-    entry: str
-    kind: str
-    state: str = "planned"
-    plan: dict = Field(default_factory=dict)

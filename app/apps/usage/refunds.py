@@ -1,8 +1,8 @@
 """
 What a cancelled usage gives back to each entry it drew from.
 
-Used by the cancel route and by the one-time repair of past refunds
-(``apps.usage.repair_refunds``), so both follow the same rules.
+Used by the cancel route. The one-time repair of past refunds ships in a
+separate PR and follows the same rules.
 
 Rules (Trello card 58, saas PR #11):
 - The amount goes back to the first bundle of the asset (the one a usage
@@ -318,7 +318,7 @@ class ReversalPlan:
         if self.redirected:
             extra["refund_redirected"] = self.redirected
         if self.no_active_pack:
-            # Read by the one-time repair: not to be moved later.
+            # Read by the one-time repair (separate PR): not to be moved later.
             extra["refund_no_active_pack"] = self.no_active_pack
         if self.manual_credit:
             extra["manual_credit_needed"] = True
