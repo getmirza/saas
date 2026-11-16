@@ -47,11 +47,11 @@ from apps.config.schemas import MeteredAssetConfig
 from apps.enrollment.billing_scope import resolve_billing_scope
 from apps.enrollment.billing_snapshot import build_billing_snapshot
 from apps.enrollment.models import Enrollment
-from apps.usage.services import drawable_units, record_usage
+from apps.usage.services import drawable_pool, drawable_units, record_usage
 
 from . import operations
 from .models import MeteredSession
-from .schemas import SessionCreateSchema
+from .schemas import AssetSummarySchema, SessionCreateSchema
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +138,38 @@ async def live_sessions(tenant_id: str, user_id: str, asset: str) -> int:
         "asset": asset,
         "lease_until": {"$gt": _now()},
     })
+
+
+async def asset_summary(
+    tenant_id: str,
+    user_id: str,
+    asset: str,
+    *,
+    workspace_id: str | None = None,
+    variant: str | None = None,
+) -> AssetSummarySchema:
+    """
+    Return what a user has of a metered asset, for an app to show.
+
+    The units a session could draw now (the pools ``open_session`` reads),
+    when the last of them expires, and how many sessions run beside the limit.
+    """
+    pool = await drawable_pool(
+        tenant_id, user_id, asset, workspace_id=workspace_id, variant=variant
+    )
+    held = [(enrollment, quota) for enrollment, quota in pool if quota > 0]
+    units = sum((quota for _, quota in held), Decimal(0))
+    expiries = [enrollment.expire_at for enrollment, _ in held]
+    # One enrollment without an end: the units never expire.
+    expire_at = None if not expiries or None in expiries else max(expiries)
+    rules = await asset_rules(tenant_id, asset)
+    return AssetSummarySchema(
+        asset=asset,
+        units_left=units if units.is_finite() else Decimal(str(UNLIMITED)),
+        expire_at=expire_at,
+        live_sessions=await live_sessions(tenant_id, user_id, asset),
+        max_sessions=rules.max_sessions,
+    )
 
 
 async def reserved_by_others(session: MeteredSession) -> float:

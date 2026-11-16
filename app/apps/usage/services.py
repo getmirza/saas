@@ -246,6 +246,21 @@ async def drawable_units(
     Trial enrollments are left out, as ``create_usage`` leaves them out for
     every usage that is not a coin transcription.
     """
+    pool = await drawable_pool(
+        tenant_id, user_id, asset, workspace_id=workspace_id, variant=variant
+    )
+    return sum((quota for _, quota in pool), Decimal(0))
+
+
+async def drawable_pool(
+    tenant_id: str,
+    user_id: str,
+    asset: str,
+    *,
+    workspace_id: str | None = None,
+    variant: str | None = None,
+) -> list[tuple[Enrollment, Decimal]]:
+    """Return the enrollments ``drawable_units`` counts, with what each has left."""
     everything = Decimal("Infinity")
     pool, _ = await select_enrollment(
         tenant_id=tenant_id,
@@ -255,7 +270,7 @@ async def drawable_units(
         variant=variant or None,
         workspace_id=workspace_id,
     )
-    total = sum((quota for _, quota, _ in pool), Decimal(0))
+    found = [(enrollment, quota) for enrollment, quota, _ in pool]
     if workspace_id:
         personal, _ = await select_enrollment(
             tenant_id=tenant_id,
@@ -266,8 +281,8 @@ async def drawable_units(
             workspace_id=None,
             exclude_ids={enrollment.uid for enrollment, *_ in pool},
         )
-        total += sum((quota for _, quota, _ in personal), Decimal(0))
-    return total
+        found += [(enrollment, quota) for enrollment, quota, _ in personal]
+    return found
 
 
 async def _is_lent(tenant_id: str, asset: str, *, wanted: bool) -> bool:

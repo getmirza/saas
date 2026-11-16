@@ -161,3 +161,16 @@ class MeteredSessionSchema(TenantUserEntitySchema):
     settled_at: datetime | None = None
     due_at: datetime | None = None
     tries: int = 0
+
+
+class AssetSummarySchema(BaseModel):
+    """What a user has of a metered asset (``GET /sessions/summary``)."""
+
+    asset: str
+    units_left: Decimal
+    # When the last enrollment with units left ends; None: no units, or one
+    # of them never ends.
+    expire_at: datetime | None = None
+    # Sessions that hold a slot now, and the most that may (None: no limit).
+    live_sessions: int = 0
+    max_sessions: int | None = None
