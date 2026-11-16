@@ -167,6 +167,16 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
 
         # A part of an operation pays only what the operation's other parts
         # have not paid (see usage_parts).
+        if data.operation_key:
+            # Only a service may tie a usage to an operation: a person could
+            # name a real operation with made-up units and make it free.
+            require_scope(
+                user,
+                self.resource_path,
+                "create",
+                user_id=user_id,
+                workspace_id=workspace_id,
+            )
         part = await usage_parts.price(user.tenant_id, user_id, data)
         if part.covered:
             return JSONResponse(part.covered_body(user.tenant_id, user_id, data))
@@ -185,10 +195,11 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
                 actor_type=actor_type,
                 actor_id=actor_id,
             )
-        except BaseHTTPException as error:
-            if error.status_code < 500:
-                # Surely not recorded: the operation does not count it.
-                await part.release()
+        except BaseException:
+            # A charge whose usage is not recorded must not stay in the
+            # operation (its units would count as paid). If the usage was
+            # saved after all, the retry with the same key counts it again.
+            await part.release()
             raise
         return item
 

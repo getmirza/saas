@@ -166,9 +166,6 @@ async def _overdue_debt_exists(
     return False
 
 
-BORROWABLE_ASSET = "coin"
-
-
 async def build_billing_snapshot(
     *,
     tenant_id: str,
@@ -213,7 +210,8 @@ async def build_billing_snapshot(
     )
 
     if postpaid:
-        # Only coin can be borrowed; other assets have no credit headroom.
+        # Only the assets the tenant lends (coins by default) have credit
+        # headroom; every other asset is paid from what the user has.
         credit_limit = (
             max(
                 Decimal(0),
@@ -225,7 +223,7 @@ async def build_billing_snapshot(
                     variant=variant,
                 ),
             )
-            if asset == BORROWABLE_ASSET
+            if asset in await Configuration.borrowable(tenant_id)
             else Decimal(0)
         )
         remaining_headroom = max(Decimal(0), credit_limit - debt)

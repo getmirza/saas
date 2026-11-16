@@ -233,11 +233,9 @@ async def open_session(
         variant=data.variant or None,
         operation_key=data.operation_key,
         fallback=data.fallback,
-        meta_data={
-            **(data.meta_data or {}),
-            "actor_type": actor[0],
-            "actor_id": actor[1],
-        },
+        meta_data=data.meta_data,
+        actor_type=actor[0],
+        actor_id=actor[1],
         status="open",
         lease_until=now + timedelta(seconds=LEASE_SECONDS),
     )
@@ -295,8 +293,59 @@ async def open_session(
     return session
 
 
+async def _regain_slot(session: MeteredSession, now: datetime) -> None:
+    """
+    Give a session that lost its slot a free one, or move it to the fallback.
+
+    A session without a heartbeat for ``LEASE_SECONDS`` loses its slot, and
+    another session may take it. When this one then comes back it must not go
+    on as a subscription session beside a full limit: it takes a free slot,
+    or it is paid by the fallback from here on and the caller is told
+    (``billing: fallback``). When the fallback cannot pay either, the session
+    is capped at the units it has used, so the caller ends it.
+    """
+    rules = await asset_rules(session.tenant_id, session.asset)
+    slot = None
+    if rules.max_sessions is not None:
+        slot = await _take_slot(session, rules.max_sessions, now)
+    if slot is not None or rules.max_sessions is None:
+        await _sessions().update_one(
+            {"uid": session.uid, "status": "open"}, {"$set": {"slot": slot}}
+        )
+        return
+    fresh = await MeteredSession.find_one({"uid": session.uid})
+    can_pay = await _fallback_can_pay(fresh)
+    await _sessions().update_one(
+        {"uid": session.uid, "status": "open"},
+        {
+            "$set": {
+                "billing": "fallback",
+                "reason": "session_limit",
+                "slot": None,
+                "reserved_units": 0.0,
+                "hold_until": None,
+                "cap_units": None if can_pay else float(fresh.units_used),
+            }
+        },
+    )
+    logger.warning(
+        "session.slot_lost tenant=%s user=%s session=%s asset=%s units_used=%g "
+        "fallback_can_pay=%s (moved to the fallback)",
+        session.tenant_id,
+        session.user_id,
+        session.uid,
+        session.asset,
+        fresh.units_used,
+        can_pay,
+    )
+
+
 async def heartbeat(session: MeteredSession, units_used: float) -> MeteredSession:
-    """Renew the session's lease and keep the units used so far."""
+    """
+    Renew the session's lease and keep the units used so far.
+
+    The answer's ``billing`` can change: see ``_regain_slot``.
+    """
     now = _now()
     lease_until = now + timedelta(seconds=LEASE_SECONDS)
     update: dict[str, Any] = {
@@ -309,22 +358,54 @@ async def heartbeat(session: MeteredSession, units_used: float) -> MeteredSessio
         {"uid": session.uid, "status": "open"}, update
     )
     if renewed.matched_count and session.slot:
-        await _slots().update_one(
+        held = await _slots().update_one(
             {"_id": session.slot, "session_id": session.uid},
             {"$set": {"lease_until": lease_until}},
         )
+        if not held.matched_count:
+            await _regain_slot(session, now)
     return await MeteredSession.find_one({"uid": session.uid})
+
+
+class SessionChangedError(RuntimeError):
+    """The stored session is no longer in the state this settle started from."""
+
+
+async def _set(
+    session: MeteredSession, fields: dict[str, Any], **expect: object
+) -> None:
+    """
+    Write only ``fields`` of a session that is still ``settling``.
+
+    Never the whole document: a copy read before another worker finished the
+    session must not write its old state back. Raises SessionChangedError
+    when the session is not ``settling`` any more (or not as ``expect`` says).
+    """
+    result = await _sessions().update_one(
+        {"uid": session.uid, "status": "settling", **expect}, {"$set": fields}
+    )
+    if not result.matched_count:
+        raise SessionChangedError(session.uid)
+    for name, value in fields.items():
+        setattr(session, name, value)
+
+
+def _key(session: MeteredSession, part: str = "") -> str:
+    """
+    Return the session's own key for a usage or an operation part.
+
+    Built from the session's id, never from the caller's finish key: a finish
+    key used again for another session must not return this session's usages.
+    """
+    return f"session:{session.uid}:{part}" if part else f"session:{session.uid}"
 
 
 # ---------------------------------------------------------------- settling
 
 
 def _usage_meta(session: MeteredSession, billing: str, units: float) -> dict:
-    meta = dict(session.meta_data or {})
-    for name in ("actor_type", "actor_id"):
-        meta.pop(name, None)
     return {
-        **meta,
+        **(session.meta_data or {}),
         "session_id": session.uid,
         "billing": billing,
         "units": units,
@@ -333,8 +414,7 @@ def _usage_meta(session: MeteredSession, billing: str, units: float) -> dict:
 
 
 def _actor(session: MeteredSession) -> dict[str, str | None]:
-    meta = session.meta_data or {}
-    return {"actor_type": meta.get("actor_type"), "actor_id": meta.get("actor_id")}
+    return {"actor_type": session.actor_type, "actor_id": session.actor_id}
 
 
 async def _record(
@@ -367,6 +447,9 @@ async def _record(
         return None
     if usage.uid not in session.usage_ids:
         session.usage_ids.append(usage.uid)
+        await _sessions().update_one(
+            {"uid": session.uid}, {"$addToSet": {"usage_ids": usage.uid}}
+        )
     return float(usage.amount)
 
 
@@ -381,11 +464,18 @@ async def _draw(session: MeteredSession, want: float) -> float:
     wrongly read as "nothing drawn". Only a 402 says nothing was recorded;
     then what is left now is asked once more.
     """
-    key = f"{session.finish_key}:asset"
+    key = _key(session, "asset")
     for last in (False, True):
         if session.asked is None:
-            session.asked = round(min(want, await _available(session)), _UNITS)
-            await session.save()
+            asked = round(min(want, await _available(session)), _UNITS)
+            try:
+                await _set(session, {"asked": asked}, asked=None)
+            except SessionChangedError:
+                # Another worker asked first: record what it stored.
+                stored = await MeteredSession.find_one({"uid": session.uid})
+                if stored.status != "settling" or stored.asked is None:
+                    raise
+                session.asked = stored.asked
         if session.asked <= 0:
             return 0.0
         drawn = await _record(
@@ -399,11 +489,8 @@ async def _draw(session: MeteredSession, want: float) -> float:
         )
         if drawn is not None:
             return drawn
-        if last:
-            session.asked = 0.0
-            await session.save()
-            return 0.0
-        session.asked = None  # a sure "not recorded": ask for what is left
+        # A sure "not recorded": ask for what is left, once.
+        await _set(session, {"asked": 0.0 if last else None}, asked=session.asked)
     return 0.0
 
 
@@ -411,8 +498,8 @@ async def _draw_part(
     session: MeteredSession, units: float, rules: MeteredAssetConfig
 ) -> tuple[float, bool]:
     """Draw the session's own share of its operation; return (drawn, in it)."""
-    key = session.finish_key or ""
-    scope = (session.tenant_id, session.user_id)
+    key = _key(session)
+    scope = (session.tenant_id, session.user_id, session.asset)
     part = None
     if session.operation_key:
         part = await operations.claim(
@@ -462,12 +549,13 @@ async def _fallback_share(
     rules: MeteredAssetConfig,
 ) -> tuple[float, float]:
     """Return (units the session pays on the fallback asset, units covered)."""
-    key = f"{session.finish_key}:fallback"
+    key = _key(session, "fallback")
     own = session.billing == "subscription"
     if session.operation_key and (in_operation or not own):
         charge = await operations.reserve_charge(
             session.tenant_id,
             session.user_id,
+            session.asset,
             session.operation_key,
             key,
             units,
@@ -481,31 +569,58 @@ async def _fallback_share(
     return round(max(0.0, units - drawn), _UNITS), drawn
 
 
-async def _charge_fallback(session: MeteredSession, pay_units: float) -> None:
+async def release_reserved(session: MeteredSession) -> None:
+    """
+    Take the session's fallback charge out of its operation.
+
+    A charge is reserved before its usage is recorded. When nothing paid it
+    (the fallback refused, there is no fallback, the session was given up),
+    its units must not count as paid: another part of the operation would
+    then be free for them.
+    """
+    if session.operation_key:
+        await operations.release_charge(
+            session.tenant_id,
+            session.user_id,
+            session.asset,
+            session.operation_key,
+            _key(session, "fallback"),
+        )
+
+
+async def _charge_fallback(
+    session: MeteredSession, pay_units: float
+) -> dict[str, float]:
     """Charge the units the asset does not cover on the fallback asset."""
-    session.fallback_units = pay_units
-    session.fallback_amount = 0.0
-    session.fallback_unpaid = 0.0
-    fallback = session.fallback
+    outcome = {
+        "fallback_units": pay_units,
+        "fallback_amount": 0.0,
+        "fallback_unpaid": 0.0,
+    }
     if pay_units <= 0:
-        return
-    if fallback is None:
+        return outcome
+    fallback = session.fallback
+    amount = (
+        0.0
+        if fallback is None
+        else round(pay_units * float(fallback.unit_price), _AMOUNT)
+    )
+    if fallback is None or amount <= 0:
+        await release_reserved(session)
         logger.warning(
-            "session.uncovered tenant=%s user=%s session=%s units=%g (no fallback)",
+            "session.uncovered tenant=%s user=%s session=%s units=%g "
+            "(nothing pays them)",
             session.tenant_id,
             session.user_id,
             session.uid,
             pay_units,
         )
-        return
-    amount = round(pay_units * float(fallback.unit_price), _AMOUNT)
-    if amount <= 0:
-        return
+        return outcome
     paid = await _record(
         session,
         asset=fallback.asset,
         amount=amount,
-        key=f"{session.finish_key}:fallback",
+        key=_key(session, "fallback"),
         billing=(
             "subscription_overflow" if session.billing == "subscription" else "fallback"
         ),
@@ -513,17 +628,11 @@ async def _charge_fallback(session: MeteredSession, pay_units: float) -> None:
         borrow=await Configuration.is_postpaid(session.tenant_id),
     )
     if paid is not None:
-        session.fallback_amount = paid
-        return
+        outcome["fallback_amount"] = paid
+        return outcome
     # Refused (no coins, no credit): surely not recorded.
-    session.fallback_unpaid = amount
-    if session.operation_key:
-        await operations.release_charge(
-            session.tenant_id,
-            session.user_id,
-            session.operation_key,
-            f"{session.finish_key}:fallback",
-        )
+    outcome["fallback_unpaid"] = amount
+    await release_reserved(session)
     logger.warning(
         "session.fallback_unpaid tenant=%s user=%s session=%s asset=%s units=%g "
         "amount=%g",
@@ -534,26 +643,19 @@ async def _charge_fallback(session: MeteredSession, pay_units: float) -> None:
         pay_units,
         amount,
     )
+    return outcome
 
 
-async def settle(session: MeteredSession) -> MeteredSession:
-    """
-    Charge a finished session. Safe to repeat until it is ``finished``.
-
-    Every step is kept under the session's finish key: a repeated settle
-    records nothing twice.
-    """
-    if session.status != "settling":
-        return session
+async def _settle(session: MeteredSession) -> MeteredSession:
     rules = await asset_rules(session.tenant_id, session.asset)
     units = round(float(session.finish_units or 0.0), _UNITS)
     drawn, in_operation = 0.0, False
     if session.billing == "subscription" and units > 0:
         if session.asset_units_drawn is None:
             drawn, in_operation = await _draw_part(session, units, rules)
-            session.asset_units_drawn = drawn
-            session.in_operation = in_operation
-            await session.save()
+            await _set(
+                session, {"asset_units_drawn": drawn, "in_operation": in_operation}
+            )
         else:
             drawn, in_operation = session.asset_units_drawn, bool(session.in_operation)
     pay_units, covered = 0.0, drawn
@@ -561,15 +663,20 @@ async def settle(session: MeteredSession) -> MeteredSession:
         pay_units, covered = await _fallback_share(
             session, units, drawn, in_operation, rules
         )
-    await _charge_fallback(session, pay_units)
-    session.asset_units_drawn = drawn
-    session.covered_units = covered
-    session.status = "finished"
-    session.settled_at = _now()
-    session.reserved_units = 0.0
-    session.hold_until = None
-    session.due_at = None
-    await session.save()
+    outcome = await _charge_fallback(session, pay_units)
+    await _set(
+        session,
+        {
+            **outcome,
+            "asset_units_drawn": drawn,
+            "covered_units": covered,
+            "status": "finished",
+            "settled_at": _now(),
+            "reserved_units": 0.0,
+            "hold_until": None,
+            "due_at": None,
+        },
+    )
     logger.info(
         "session.settled tenant=%s user=%s session=%s asset=%s billing=%s units=%g "
         "asset_units_drawn=%g covered_units=%g fallback_units=%g fallback_amount=%g "
@@ -582,13 +689,30 @@ async def settle(session: MeteredSession) -> MeteredSession:
         units,
         drawn,
         covered,
-        session.fallback_units or 0.0,
-        session.fallback_amount or 0.0,
-        session.fallback_unpaid or 0.0,
+        outcome["fallback_units"],
+        outcome["fallback_amount"],
+        outcome["fallback_unpaid"],
         session.operation_key or "-",
         session.finished_by,
     )
     return session
+
+
+async def settle(session: MeteredSession) -> MeteredSession:
+    """
+    Charge a finished session. Safe to repeat until it is ``finished``.
+
+    Every step is kept under the session's own keys, so a repeated settle
+    records nothing twice; and every write is of single fields of a session
+    that is still ``settling``, so a copy read before another worker finished
+    it cannot write its old state back. Such a copy just gets the stored one.
+    """
+    if session.status != "settling":
+        return session
+    try:
+        return await _settle(session)
+    except SessionChangedError:
+        return await MeteredSession.find_one({"uid": session.uid})
 
 
 async def finish(

@@ -34,9 +34,27 @@ class UsageCreateSchema(BaseModel):
     # earlier fallback charge of the operation covers. ``units_amount`` is
     # the part of ``amount`` that is for those units (default: all of it);
     # the rest, for example a translation, is charged in full.
+    # ``operation_asset`` is the asset the operation's sessions meter (for
+    # example ``dictation_seconds``; the usage itself is in ``asset``). A part
+    # of an operation needs its own ``idempotency_key``: its place in the
+    # operation is kept under it, so a retry is the same part. Only a service
+    # may name an operation.
     operation_key: str | None = Field(default=None, min_length=1, max_length=200)
+    operation_asset: str | None = Field(default=None, min_length=1, max_length=200)
     units: Decimal | None = Field(default=None, gt=0)
     units_amount: Decimal | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def validate_operation_part(self) -> Self:
+        fields = (self.operation_key, self.operation_asset, self.units)
+        if not any(fields) and self.units_amount is None:
+            return self
+        if not all(fields) or not self.idempotency_key:
+            raise ValueError(
+                "operation_key, operation_asset, units and idempotency_key "
+                "must be given together"
+            )
+        return self
 
     @model_validator(mode="after")
     def validate_enrollment_id(self) -> Self:

@@ -68,7 +68,7 @@ async def test_a_session_within_the_units_left_costs_no_coins() -> None:
     assert session.fallback_amount == 0
     [usage] = await usages(user.uid, SECONDS)
     assert float(usage.amount) == pytest.approx(12.5)
-    assert usage.idempotency_key == "finish-0001:asset"
+    assert usage.idempotency_key == f"session:{session.uid}:asset"
     assert usage.meta_data["billing"] == "subscription"
     assert usage.meta_data["session_id"] == session.uid
     assert (usage.actor_type, usage.actor_id) == ("api_key", "test-key")
@@ -89,7 +89,7 @@ async def test_units_above_what_is_left_go_to_the_fallback_asset() -> None:
     assert await left(user.uid, SECONDS) == 0
     [coins] = await usages(user.uid, COIN)
     assert float(coins.amount) == pytest.approx(coins_for(15))
-    assert coins.idempotency_key == "finish-0002:fallback"
+    assert coins.idempotency_key == f"session:{session.uid}:fallback"
     assert coins.meta_data["billing"] == "subscription_overflow"
     assert coins.meta_data["units"] == 15
     assert len(session.usage_ids) == 2

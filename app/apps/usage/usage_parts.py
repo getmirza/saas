@@ -14,7 +14,6 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from decimal import Decimal
-from uuid import uuid4
 
 from apps.session import operations
 
@@ -32,7 +31,7 @@ class PricedPart:
     amount: Decimal
     meta_data: dict | None
     covered: bool = False
-    _release: tuple[str, str, str, str] | None = field(default=None, repr=False)
+    _release: tuple[str, str, str, str, str] | None = field(default=None, repr=False)
 
     async def release(self) -> None:
         """Take the part out of its operation: its usage was not recorded."""
@@ -64,25 +63,27 @@ class PricedPart:
 
 async def price(tenant_id: str, user_id: str, data: UsageCreateSchema) -> PricedPart:
     """Return what the usage pays as a part of its operation, if it names one."""
-    if not data.operation_key or not data.units:
+    if not (data.operation_key and data.operation_asset and data.units):
         return PricedPart(amount=data.amount, meta_data=data.meta_data)
-    if data.idempotency_key and await Usage.find_one({
+    scope = (tenant_id, user_id, data.operation_asset, data.operation_key)
+    part_key = data.idempotency_key or ""  # the schema requires it
+    if await Usage.find_one({
         "tenant_id": tenant_id,
-        "idempotency_key": data.idempotency_key,
+        "idempotency_key": part_key,
         "is_deleted": False,
     }):
         # A replay: record_usage returns the usage recorded the first time.
+        # Its place in the operation counts (again, when an earlier answer
+        # was lost and the place was given back).
+        await operations.restore_charge(*scope, part_key)
         return PricedPart(amount=data.amount, meta_data=data.meta_data)
     units = float(data.units)
-    part_key = data.idempotency_key or f"usage:{uuid4()}"
     # The usage is kept as a part even when it is the operation's first one:
     # a later session of the operation must not draw units this usage paid.
-    record = await operations.find(tenant_id, user_id, data.operation_key)
+    record = await operations.find(*scope)
     limit = (record or {}).get("max_usage_parts") or operations.DEFAULT_MAX_USAGE_PARTS
     charge = await operations.reserve_charge(
-        tenant_id,
-        user_id,
-        data.operation_key,
+        *scope,
         part_key,
         units,
         kind="usage",
@@ -92,6 +93,7 @@ async def price(tenant_id: str, user_id: str, data: UsageCreateSchema) -> Priced
     )
     meta = dict(data.meta_data or {})
     meta["operation_key"] = data.operation_key
+    meta["operation_asset"] = data.operation_asset
     if charge is None:
         # Not this operation any more (too many parts, or too old): in full.
         meta["operation_closed"] = True
@@ -120,5 +122,5 @@ async def price(tenant_id: str, user_id: str, data: UsageCreateSchema) -> Priced
         amount=amount,
         meta_data=meta,
         covered=amount <= 0,
-        _release=(tenant_id, user_id, data.operation_key, part_key),
+        _release=(*scope, part_key),
     )

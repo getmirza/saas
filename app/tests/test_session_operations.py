@@ -72,14 +72,22 @@ async def file_part(
 ) -> usage_parts.PricedPart:
     """Charge another usage of the operation (its file) the way the route does."""
     cost = Decimal(str(units)) * PRICE
+    named = user.operation if operation == "" else operation
     data = UsageCreateSchema(
         user_id=user.uid,
         asset=COIN,
         amount=cost + extra,
         idempotency_key=key or f"file-{uuid4()}",
-        operation_key=user.operation if operation == "" else operation,
-        units=Decimal(str(units)),
-        units_amount=cost if extra else None,
+        **(
+            {
+                "operation_key": named,
+                "operation_asset": SECONDS,
+                "units": Decimal(str(units)),
+                "units_amount": cost if extra else None,
+            }
+            if named
+            else {}
+        ),
     )
     part = await usage_parts.price(TENANT, user.uid, data)
     if part.covered:
@@ -211,7 +219,10 @@ async def test_only_the_limit_of_many_simultaneous_parts_join_the_operation() ->
     user_id = a_user().uid
 
     claims = await asyncio.gather(
-        *(operations.claim(TENANT, user_id, "op", f"k-{n}", 25) for n in range(9))
+        *(
+            operations.claim(TENANT, user_id, SECONDS, "op", f"k-{n}", 25)
+            for n in range(9)
+        )
     )
 
     joined = [c for c in claims if c is not None]
@@ -225,7 +236,7 @@ async def test_a_part_after_the_operations_window_is_charged_on_its_own(
     await live_part(payer, 25)
     long_ago = operations._now() - operations.WINDOW - timedelta(hours=1)
     await operations._collection().update_one(
-        {"_id": operations.doc_id(TENANT, payer.uid, payer.operation)},
+        {"_id": operations.doc_id(TENANT, payer.uid, SECONDS, payer.operation)},
         {"$set": {"created_at": long_ago, "expires_at": long_ago + operations.WINDOW}},
     )
 
@@ -451,25 +462,25 @@ async def test_claims_are_the_units_above_every_earlier_claim() -> None:
     user_id = a_user().uid
 
     sizes = [
-        (await operations.claim(TENANT, user_id, "op", f"k-{n}", upto)).units
+        (await operations.claim(TENANT, user_id, SECONDS, "op", f"k-{n}", upto)).units
         for n, upto in enumerate([10, 4, 25, 31.5])
     ]
 
     assert sizes == [10, 0, 15, 6.5]
-    record = await operations.find(TENANT, user_id, "op")
+    record = await operations.find(TENANT, user_id, SECONDS, "op")
     # For session parts, claims without an outcome count as covered.
     assert operations.covered_units(record) == pytest.approx(31.5)
     # For other parts, only what a usage confirms counts.
     assert operations.covered_units(record, confirmed_only=True) == 0
-    await operations.set_drawn(TENANT, user_id, "op", "k-0", 10)
-    await operations.set_drawn(TENANT, user_id, "op", "k-2", 3)
-    record = await operations.find(TENANT, user_id, "op")
+    await operations.set_drawn(TENANT, user_id, SECONDS, "op", "k-0", 10)
+    await operations.set_drawn(TENANT, user_id, SECONDS, "op", "k-2", 3)
+    record = await operations.find(TENANT, user_id, SECONDS, "op")
     assert operations.covered_units(record) == pytest.approx(10 + 3 + 6.5)
     assert operations.covered_units(record, confirmed_only=True) == 13
     assert operations.pending_units(record) == pytest.approx(6.5)
-    again = await operations.claim(TENANT, user_id, "op", "k-2", 25)
+    again = await operations.claim(TENANT, user_id, SECONDS, "op", "k-2", 25)
     assert (again.units, again.drawn) == (15, 3)
-    assert await operations.find(TENANT, user_id, "missing") is None
+    assert await operations.find(TENANT, user_id, SECONDS, "missing") is None
 
 
 async def test_simultaneous_fallback_parts_never_pay_the_same_units() -> None:
@@ -480,6 +491,7 @@ async def test_simultaneous_fallback_parts_never_pay_the_same_units() -> None:
             operations.reserve_charge(
                 TENANT,
                 user_id,
+                SECONDS,
                 "op",
                 f"k-{n}",
                 25,
@@ -495,6 +507,7 @@ async def test_simultaneous_fallback_parts_never_pay_the_same_units() -> None:
     again = await operations.reserve_charge(
         TENANT,
         user_id,
+        SECONDS,
         "op",
         "k-0",
         25,

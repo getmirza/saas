@@ -121,6 +121,8 @@ async def _settle_one(doc: dict[str, Any], now: datetime) -> bool | None:
                 {"uid": doc["uid"], "status": "settling"},
                 {"$set": {"status": "failed", "due_at": None}},
             )
+            # What it reserved in its operation was never paid.
+            await services.release_reserved(session)
             # A person must look: this session was never charged in full.
             logger.error(  # ruff: ignore[error-instead-of-exception] - summary line
                 "session.reconcile_gave_up tenant=%s user=%s session=%s tries=%d",

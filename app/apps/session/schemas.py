@@ -22,7 +22,8 @@ class Fallback(BaseModel):
     """
 
     asset: str = "coin"
-    unit_price: Decimal = Field(ge=0)
+    # A free fallback would let its units count as paid: not accepted.
+    unit_price: Decimal = Field(gt=0)
     precheck_units: Decimal = Field(default=Decimal(1), ge=0)
 
     @field_validator("unit_price", "precheck_units", mode="before")
@@ -103,6 +104,7 @@ class CoverageSchema(BaseModel):
     """
 
     operation_key: str
+    asset: str
     exists: bool
     covered_units: Decimal = Decimal(0)
     pending_units: Decimal = Decimal(0)
@@ -116,6 +118,11 @@ class MeteredSessionSchema(TenantUserEntitySchema):
     variant: str | None = None
     operation_key: str | None = None
     fallback: Fallback | None = None
+
+    # Who opened the session (as for usages); only that caller, or a service
+    # with a scope, may send its heartbeats and its finish.
+    actor_type: str | None = None
+    actor_id: str | None = None
 
     billing: Billing = "refused"
     reason: str | None = None

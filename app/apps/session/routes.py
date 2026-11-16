@@ -8,7 +8,7 @@ from fastapi_mongo_base.utils import usso_routes
 from usso import UserData
 
 from apps.usage.actor import usage_actor
-from utils.access import require_own_or_scope
+from utils.access import require_own_or_scope, require_scope
 from utils.not_found import NotFoundIs404Mixin
 
 from . import operations, services
@@ -57,8 +57,20 @@ class SessionRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
     schema = MeteredSessionSchema
 
     def config_routes(self, **kwargs: object) -> None:
+        # No generic routes: a session holds billing state, so reading it is
+        # for services, and nobody edits or deletes one.
         super().config_routes(
-            create_route=False, update_route=False, delete_route=False
+            list_route=False,
+            retrieve_route=False,
+            create_route=False,
+            update_route=False,
+            delete_route=False,
+        )
+        self.router.add_api_route(
+            "/{uid:str}",
+            self.read_session,
+            methods=["GET"],
+            response_model=MeteredSessionSchema,
         )
         self.router.add_api_route(
             "",
@@ -100,6 +112,17 @@ class SessionRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             user_id=data.user_id,
             workspace_id=data.workspace_id,
         )
+        if data.operation_key:
+            # An operation ties this session's charge to other requests: only
+            # a service may say which requests are one operation. A person
+            # could name a real operation and make its parts free.
+            require_scope(
+                user,
+                self.resource_path,
+                "create",
+                user_id=data.user_id or user.uid,
+                workspace_id=data.workspace_id,
+            )
         session = await services.open_session(
             tenant_id=user.tenant_id,
             user_id=data.user_id or user.uid,
@@ -116,12 +139,34 @@ class SessionRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             lease_seconds=services.LEASE_SECONDS,
         )
 
-    async def _owned(self, user: UserData, uid: str, action: str) -> MeteredSession:
+    async def _driven_by(self, user: UserData, uid: str) -> MeteredSession:
+        """
+        Return the session when the caller may send its heartbeats and finish.
+
+        That is the caller that opened it (the same person, the same key), or
+        a service with a scope. Not the user a service runs it for: they could
+        end their own dictation with 0 units.
+        """
         session = await self.get_item(uid=uid, tenant_id=user.tenant_id)
-        require_own_or_scope(
+        opened_it = (session.actor_type, session.actor_id) == usage_actor(user)
+        if not opened_it:
+            require_scope(
+                user,
+                self.resource_path,
+                "update",
+                user_id=session.user_id,
+                workspace_id=session.workspace_id,
+            )
+        return session
+
+    async def read_session(self, request: Request, uid: str) -> MeteredSessionSchema:
+        """Read one session (support and services; needs a scope)."""
+        user = await self.get_user(request)
+        session = await self.get_item(uid=uid, tenant_id=user.tenant_id)
+        require_scope(
             user,
             self.resource_path,
-            action,
+            "read",
             user_id=session.user_id,
             workspace_id=session.workspace_id,
         )
@@ -137,7 +182,7 @@ class SessionRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
         server (its lease ran out and it was settled): stop it.
         """
         user = await self.get_user(request)
-        session = await self._owned(user, uid, "update")
+        session = await self._driven_by(user, uid)
         session = await services.heartbeat(session, float(data.units_used))
         return HeartbeatResponseSchema(
             session_id=session.uid,
@@ -158,7 +203,7 @@ class SessionRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
         settles it later (or on the next repeat) and charges nothing twice.
         """
         user = await self.get_user(request)
-        session = await self._owned(user, uid, "update")
+        session = await self._driven_by(user, uid)
         if session.status == "refused":
             raise BaseHTTPException(
                 409, "session_refused", "A refused session has nothing to finish"
@@ -184,24 +229,31 @@ class OperationRouter(usso_routes.AbstractTenantUSSORouter):
         )
 
     async def coverage(
-        self, request: Request, operation_key: str, user_id: str | None = None
+        self,
+        request: Request,
+        operation_key: str,
+        asset: str,
+        user_id: str | None = None,
     ) -> CoverageSchema:
         """
         Return the units an operation's confirmed draws cover.
 
         A usage that names the operation (``POST /usages`` with
-        ``operation_key`` and ``units``) is reduced by them automatically;
-        this is for a caller that wants to know before.
+        ``operation_key``, ``operation_asset`` and ``units``) is reduced by
+        them automatically; this is for a service that wants to know before.
+        Needs a scope, like everything about operations.
         """
         user = await self.get_user(request)
-        require_own_or_scope(user, self.resource_path, "read", user_id=user_id)
-        record = await operations.find(
-            user.tenant_id, user_id or user.uid, operation_key
-        )
+        user_id = user_id or user.uid
+        require_scope(user, self.resource_path, "read", user_id=user_id)
+        record = await operations.find(user.tenant_id, user_id, asset, operation_key)
         if record is None:
-            return CoverageSchema(operation_key=operation_key, exists=False)
+            return CoverageSchema(
+                operation_key=operation_key, asset=asset, exists=False
+            )
         return CoverageSchema(
             operation_key=operation_key,
+            asset=asset,
             exists=True,
             covered_units=_units(operations.covered_units(record, confirmed_only=True)),
             pending_units=_units(operations.pending_units(record)),

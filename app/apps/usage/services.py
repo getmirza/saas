@@ -5,10 +5,7 @@ from fastapi_mongo_base.core.exceptions import BaseHTTPException
 
 from apps.config.models import Configuration
 from apps.enrollment.billing_scope import resolve_billing_scope
-from apps.enrollment.billing_snapshot import (
-    BORROWABLE_ASSET,
-    build_billing_snapshot,
-)
+from apps.enrollment.billing_snapshot import build_billing_snapshot
 from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import AcquisitionType, Bundle, FreemiumQuota
 from apps.enrollment.services import borrow_enrollment, get_active_enrollments
@@ -273,6 +270,11 @@ async def drawable_units(
     return total
 
 
+async def _is_lent(tenant_id: str, asset: str, *, wanted: bool) -> bool:
+    """Tell whether the tenant lends this asset (configuration; coins by default)."""
+    return wanted and asset in await Configuration.borrowable(tenant_id)
+
+
 async def create_usage(
     tenant_id: str,
     user_id: str,
@@ -365,7 +367,8 @@ async def create_usage(
         enrollment_quotas.extend(personal_quotas)
         residual = personal_residual
 
-    if residual > 0 and (not borrow or not postpaid or asset != BORROWABLE_ASSET):
+    lent = await _is_lent(tenant_id, asset, wanted=bool(borrow and postpaid))
+    if residual > 0 and not lent:
         raise BaseHTTPException(
             status_code=402,
             error_code="insufficient_enrollment",

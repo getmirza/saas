@@ -12,10 +12,11 @@ its largest part costs, once, whatever the parts were paid with:
   session, another usage that names the operation) pays only the units that
   neither confirmed asset draws nor earlier fallback charges cover.
 
-Record (collection ``metered_operations``, one document per tenant, user and
-key, removed by a TTL index after ``WINDOW``)::
+Record (collection ``metered_operations``, one document per tenant, user,
+asset and key, removed by a TTL index after ``WINDOW``)::
 
-    {_id: "<tenant>:<user>:<key>", tenant_id, user_id, operation_key,
+    {_id: "<tenant>:<user>:<asset>:<key>", tenant_id, user_id, asset,
+     operation_key,
      created_at, expires_at, version,
      claims:  [{key, session_id, upto, at, drawn}],
      charges: [{key, kind: "session"|"usage", units, at, released}]}
@@ -90,9 +91,10 @@ def _now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
-def doc_id(tenant_id: str, user_id: str, operation_key: str) -> str:
-    # Scoped by tenant and user: a key from one account never touches another.
-    return f"{tenant_id}:{user_id}:{operation_key}"
+def doc_id(tenant_id: str, user_id: str, asset: str, operation_key: str) -> str:
+    # Scoped by tenant, user and asset: a key from one account never touches
+    # another, and a session of one asset never covers another asset's units.
+    return f"{tenant_id}:{user_id}:{asset}:{operation_key}"
 
 
 def _sized(doc: dict[str, Any] | None) -> list[tuple[dict[str, Any], float]]:
@@ -141,21 +143,24 @@ def fallback_units(
 
 
 async def find(
-    tenant_id: str, user_id: str, operation_key: str
+    tenant_id: str, user_id: str, asset: str, operation_key: str
 ) -> dict[str, Any] | None:
     """Return the operation's record, or None when no part has named it."""
     doc = await _collection().find_one({
-        "_id": doc_id(tenant_id, user_id, operation_key)
+        "_id": doc_id(tenant_id, user_id, asset, operation_key)
     })
     if doc is not None and doc.get("expires_at") and doc["expires_at"] <= _now():
         return None  # its window is over; the TTL index removes it
     return doc
 
 
-def _new_fields(tenant_id: str, user_id: str, key: str, now: datetime) -> dict:
+def _new_fields(
+    tenant_id: str, user_id: str, asset: str, key: str, now: datetime
+) -> dict:
     return {
         "tenant_id": tenant_id,
         "user_id": user_id,
+        "asset": asset,
         "operation_key": key,
         "created_at": now,
         "expires_at": now + WINDOW,
@@ -166,6 +171,7 @@ def _new_fields(tenant_id: str, user_id: str, key: str, now: datetime) -> dict:
 async def claim(
     tenant_id: str,
     user_id: str,
+    asset: str,
     operation_key: str,
     part_key: str,
     upto: float,
@@ -184,7 +190,7 @@ async def claim(
     window is over). The caller draws the part on its own, in full.
     """
     collection = _collection()
-    record_id = doc_id(tenant_id, user_id, operation_key)
+    record_id = doc_id(tenant_id, user_id, asset, operation_key)
     now = _now()
     absent = {
         "_id": record_id,
@@ -202,7 +208,7 @@ async def claim(
             {
                 **add,
                 "$setOnInsert": {
-                    **_new_fields(tenant_id, user_id, operation_key, now),
+                    **_new_fields(tenant_id, user_id, asset, operation_key, now),
                     "charges": [],
                 },
             },
@@ -227,23 +233,31 @@ async def claim(
 
 
 async def set_drawn(
-    tenant_id: str, user_id: str, operation_key: str, part_key: str, units: float
+    tenant_id: str,
+    user_id: str,
+    asset: str,
+    operation_key: str,
+    part_key: str,
+    units: float,
 ) -> None:
     """Store what a recorded usage confirms for the claim ``part_key``."""
     await _collection().update_one(
-        {"_id": doc_id(tenant_id, user_id, operation_key), "claims.key": part_key},
+        {
+            "_id": doc_id(tenant_id, user_id, asset, operation_key),
+            "claims.key": part_key,
+        },
         {"$set": {"claims.$.drawn": float(units), "claims.$.drawn_at": _now()}},
     )
 
 
-async def _ensure(tenant_id: str, user_id: str, operation_key: str) -> None:
+async def _ensure(tenant_id: str, user_id: str, asset: str, operation_key: str) -> None:
     now = _now()
     try:
         await _collection().update_one(
-            {"_id": doc_id(tenant_id, user_id, operation_key)},
+            {"_id": doc_id(tenant_id, user_id, asset, operation_key)},
             {
                 "$setOnInsert": {
-                    **_new_fields(tenant_id, user_id, operation_key, now),
+                    **_new_fields(tenant_id, user_id, asset, operation_key, now),
                     "claims": [],
                     "charges": [],
                 }
@@ -270,6 +284,7 @@ def _closed(doc: dict[str, Any], kind: str, max_parts: int) -> str | None:
 async def reserve_charge(
     tenant_id: str,
     user_id: str,
+    asset: str,
     operation_key: str,
     part_key: str,
     units: float,
@@ -292,13 +307,13 @@ async def reserve_charge(
     None: the operation takes no more parts of this ``kind`` (or its window
     is over); the caller charges the part on its own, in full.
     """
-    await _ensure(tenant_id, user_id, operation_key)
+    await _ensure(tenant_id, user_id, asset, operation_key)
     collection = _collection()
-    record_id = doc_id(tenant_id, user_id, operation_key)
+    record_id = doc_id(tenant_id, user_id, asset, operation_key)
     for _ in range(_MAX_TRIES):
         doc = await collection.find_one({"_id": record_id})
         if doc is None:  # pragma: no cover - made just above
-            await _ensure(tenant_id, user_id, operation_key)
+            await _ensure(tenant_id, user_id, asset, operation_key)
             continue
         covered = covered_units(doc, confirmed_only=not count_open_claims)
         for charge in doc.get("charges") or []:
@@ -339,16 +354,47 @@ async def reserve_charge(
 
 
 async def release_charge(
-    tenant_id: str, user_id: str, operation_key: str, part_key: str
+    tenant_id: str, user_id: str, asset: str, operation_key: str, part_key: str
 ) -> None:
     """Give a charge back that was surely not recorded (the fallback refused)."""
     await _collection().update_one(
         {
-            "_id": doc_id(tenant_id, user_id, operation_key),
+            "_id": doc_id(tenant_id, user_id, asset, operation_key),
             "charges": {"$elemMatch": {"key": part_key, "released": {"$ne": True}}},
         },
         {"$set": {"charges.$.released": True}, "$inc": {"version": 1}},
     )
+
+
+async def restore_charge(
+    tenant_id: str, user_id: str, asset: str, operation_key: str, part_key: str
+) -> None:
+    """
+    Count a charge again whose usage turned out to be recorded after all.
+
+    Nothing happens when the part has a charge that counts already.
+    """
+    collection = _collection()
+    record_id = doc_id(tenant_id, user_id, asset, operation_key)
+    for _ in range(_MAX_TRIES):
+        doc = await collection.find_one({"_id": record_id})
+        mine = [
+            (index, charge)
+            for index, charge in enumerate((doc or {}).get("charges") or [])
+            if charge.get("key") == part_key
+        ]
+        if not mine or any(not charge.get("released") for _, charge in mine):
+            return
+        result = await collection.update_one(
+            {"_id": record_id, "version": doc.get("version", 0)},
+            {
+                "$set": {f"charges.{mine[-1][0]}.released": False},
+                "$inc": {"version": 1},
+            },
+        )
+        if result.modified_count:
+            return
+    raise OperationBusyError(operation_key)
 
 
 async def init_indexes() -> None:

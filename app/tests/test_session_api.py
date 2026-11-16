@@ -152,7 +152,9 @@ async def test_a_person_may_not_run_a_session_for_another_user(
     ):
         response = await api.post(f"/sessions/{uid}/{path}", json=payload)
         assert response.status_code == 403, path
-    coverage = await api.get(f"/operations/x/coverage?user_id={owner.uid}")
+    coverage = await api.get(
+        f"/operations/x/coverage?asset={SECONDS}&user_id={owner.uid}"
+    )
     assert coverage.status_code == 403
     # Their own units: allowed without a scope.
     await give(intruder.uid, SECONDS, 60)
@@ -169,10 +171,13 @@ async def test_coverage_and_a_usage_that_names_its_operation(
     await give(user.uid, SECONDS, 3600)
     await give(user.uid, COIN, 100)
     nothing = (
-        await api.get(f"/operations/{operation}/coverage?user_id={user.uid}")
+        await api.get(
+            f"/operations/{operation}/coverage?asset={SECONDS}&user_id={user.uid}"
+        )
     ).json()
     assert nothing == {
         "operation_key": operation,
+        "asset": SECONDS,
         "exists": False,
         "covered_units": "0",
         "pending_units": "0",
@@ -188,7 +193,9 @@ async def test_coverage_and_a_usage_that_names_its_operation(
     )
 
     coverage = (
-        await api.get(f"/operations/{operation}/coverage?user_id={user.uid}")
+        await api.get(
+            f"/operations/{operation}/coverage?asset={SECONDS}&user_id={user.uid}"
+        )
     ).json()
     assert coverage["exists"] is True
     assert float(coverage["covered_units"]) == pytest.approx(25)
@@ -201,6 +208,7 @@ async def test_coverage_and_a_usage_that_names_its_operation(
             "amount": str(coins_for(units)),
             "idempotency_key": key,
             "operation_key": operation,
+            "operation_asset": SECONDS,
             "units": units,
         }
 
@@ -219,14 +227,16 @@ async def test_coverage_and_a_usage_that_names_its_operation(
     assert float(partly.json()["amount"]) == pytest.approx(coins_for(15))
     assert await spent(user.uid, COIN) == pytest.approx(coins_for(15))
     after = (
-        await api.get(f"/operations/{operation}/coverage?user_id={user.uid}")
+        await api.get(
+            f"/operations/{operation}/coverage?asset={SECONDS}&user_id={user.uid}"
+        )
     ).json()
     assert float(after["fallback_units"]) == pytest.approx(15)
 
     # A usage without an operation is charged as before.
     plain = await api.post(
         "/usages",
-        json={"user_id": user.uid, "asset": COIN, "amount": "1", "units": 50},
+        json={"user_id": user.uid, "asset": COIN, "amount": "1"},
     )
     assert float(plain.json()["amount"]) == pytest.approx(1)
 

@@ -125,7 +125,7 @@ async def test_a_usage_that_was_saved_but_not_noted_is_not_paid_on_the_fallback_
     assert await usages(payer.uid, COIN) == []
     last = saas.calls[-1]
     assert (last["asset"], last["amount"]) == (SECONDS, Decimal("60.0"))
-    assert last["idempotency_key"] == f"{session.finish_key}:asset"
+    assert last["idempotency_key"] == f"session:{session.uid}:asset"
     # Its file is covered by those seconds.
     await file_part(payer, 60)
     assert await usages(payer.uid, COIN) == []

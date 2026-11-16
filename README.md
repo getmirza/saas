@@ -93,12 +93,18 @@ or product: limits are tenant configuration.
 | `POST /sessions` | Open. Body: `user_id`, `workspace_id`, `asset`, `variant`, `operation_key` (optional), `fallback` `{asset, unit_price, precheck_units}`, `meta_data`. Answer: `session_id`, `billing`, `units_available`, `cap_units`, `reason`, `lease_seconds`. |
 | `POST /sessions/{id}/heartbeat` | `{units_used}`. Renews the 90 s lease (send one every 30 s). A `status` other than `open` means: stop. |
 | `POST /sessions/{id}/finish` | `{units_used, idempotency_key}`. Charges the session. Answer: `asset_units_drawn`, `covered_units`, `fallback_units`, `fallback_amount`, `fallback_unpaid`, `usages`, `settled`. Safe to repeat. |
-| `GET /operations/{key}/coverage?user_id=` | What an operation's parts have paid: confirmed `covered_units`, `pending_units`, `fallback_units`. |
-| `POST /usages` with `operation_key`, `units` (and `units_amount`) | A usage that is a part of an operation pays only the units not paid yet. Fully covered: `200` with `uid: null`, `amount: "0"`; nothing is recorded. |
+| `GET /sessions/{id}` | Read one session (services and support; needs a scope). |
+| `GET /operations/{key}/coverage?asset=&user_id=` | What an operation's parts have paid: confirmed `covered_units`, `pending_units`, `fallback_units`. Needs a scope. |
+| `POST /usages` with `operation_key`, `operation_asset`, `units`, `idempotency_key` (and `units_amount`) | A usage that is a part of an operation pays only the units not paid yet. The four fields go together (422 otherwise). Fully covered: `200` with `uid: null`, `amount: "0"`; nothing is recorded. Needs a scope. |
 | `POST /enrollments/trial` | `{user_id, asset, quota, days}`. One `promotion` enrollment per user and asset for all time (key `trial:<asset>:<user_id>`); a repeat returns the first. |
 
-Access is as for usages: a person acts on their own units; a service that
-acts for a user needs a finance scope.
+**Access.** A person may open a session on their own units and drive it
+themselves. A session a service opened is driven (heartbeat, finish) only by
+that same caller or by a service with a finance scope, never by the user it
+runs for: they could end it with 0 units. Reading a session, naming an
+`operation_key` (on a session or a usage) and the coverage need a scope: a
+person who could name an operation could make its real parts free. The
+fallback's `unit_price` must be above 0.
 
 **Billing.** `subscription`: the user has units of the asset (the workspace's
 enrollments, then the personal ones, as `create_usage` draws them) and a free
@@ -113,6 +119,20 @@ stop a session the user's own units pay.
 minus what the user's other sessions have reserved; the caller must end the
 session there. Under the asset's `min_cap_units` the session is refused.
 
+**Keys.** The usages of a session are recorded under
+`session:<id>:asset` and `session:<id>:fallback`, never under the caller's
+finish key: a finish key used again cannot return another session's usages.
+
+**Slot lost.** A session without a heartbeat for 90 s loses its slot. When
+its next heartbeat finds the slot taken, it takes a free one; when the limit
+is full the heartbeat answers `billing: fallback` (`reason: session_limit`)
+and the session is paid by the fallback from then on. If the fallback cannot
+pay, `cap_units` is set to the units used, so the caller ends it.
+
+**Borrowing.** `Configuration.borrowable_assets` (default `["coin"]`) names
+the assets a postpaid tenant lends; every other asset is paid from what the
+user has (402 otherwise) and has no credit headroom.
+
 **Tenant configuration** (`Configuration.metered_assets`, per asset):
 `max_sessions` (sessions of one user at the same time; none = no limit),
 `min_cap_units`, `max_session_parts` (4), `max_usage_parts` (2). Example:
@@ -121,7 +141,10 @@ session there. Under the asset's `min_cap_units` the session is refused.
 **One operation, one charge.** Parts that name the same `operation_key`
 (a dictation's live links, which replay the same audio, and its file) cost
 what the largest part costs, in units and on the fallback asset together
-(`metered_operations`, kept 7 days). An operation takes `max_session_parts`
+(`metered_operations`, one record per tenant, user, asset and key, kept
+7 days). A charge is reserved in the record before its usage is recorded and
+is taken out again when the usage fails, so units nothing paid never count
+as paid. An operation takes `max_session_parts`
 session parts and `max_usage_parts` other usages; a part above that is
 charged on its own in full.
 
@@ -137,7 +160,7 @@ is tried again (oldest due first, 8 tries, then `status: failed`).
 `session.expired`, `session.reconciled`, `session.reconcile_failed`,
 `session.reconcile_gave_up` (error), `session.fallback_unpaid`,
 `session.uncovered`, `session.operation_closed`, `session.usage_part`,
-`session.paid_twice` (error), `session.finish_repeated`.
+`session.paid_twice` (error), `session.finish_repeated`, `session.slot_lost`.
 
 **Known limits.** Units are not refunded by a cancelled fallback usage. While
 a draw has no outcome, another usage of the operation pays its full price; if

@@ -40,6 +40,10 @@ class Config(TenantScopedEntitySchema):
     default_borrow_period: int = 30
     coin_unit_price_irr: Decimal = Decimal("1000")
     invoice_due_days: int = 10
+    # Assets a postpaid user may go into debt for; every other asset is paid
+    # from what the user has (a 402 otherwise). Tenant data: a tenant that
+    # sells another asset on credit adds it here.
+    borrowable_assets: list[str] = Field(default_factory=lambda: ["coin"])
     # Metered-session rules per asset; an asset without an entry has no
     # session limit and no minimum.
     metered_assets: dict[str, MeteredAssetConfig] = Field(default_factory=dict)
