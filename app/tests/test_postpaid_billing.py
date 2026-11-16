@@ -430,3 +430,47 @@ async def test_create_usage_postpaid_personal_workspace_id_borrows(
             "is_deleted": False,
         }).to_list():
             await item.delete()
+
+
+async def _set_postpaid(constants: StaticData) -> None:
+    config = await Configuration.get_config(constants.tenant_id_1)
+    if config is None:
+        config = Configuration(tenant_id=constants.tenant_id_1)
+    config.billing_mode = "postpaid"
+    config.default_credit_limit = Decimal("100")
+    config.default_borrow_period = 30
+    await config.save()
+
+
+@pytest.mark.asyncio
+async def test_non_coin_asset_never_borrows(constants: StaticData) -> None:
+    user_id = uid(97)
+    await _set_postpaid(constants)
+    query = {
+        "tenant_id": constants.tenant_id_1,
+        "user_id": user_id,
+        "is_deleted": False,
+    }
+    for item in await Enrollment.find(query).to_list():
+        await item.delete()
+
+    snapshot = await build_billing_snapshot(
+        tenant_id=constants.tenant_id_1,
+        asset="dictation_seconds",
+        user_id=user_id,
+    )
+    assert snapshot.remaining_headroom == Decimal(0)
+    assert snapshot.available == Decimal(0)
+
+    with pytest.raises(BaseHTTPException) as exc_info:
+        await create_usage(
+            tenant_id=constants.tenant_id_1,
+            user_id=user_id,
+            asset="dictation_seconds",
+            amount=Decimal("5"),
+            borrow=True,
+            idempotency_key=uid(9701),
+        )
+    assert exc_info.value.status_code == 402
+    assert exc_info.value.error_code == "insufficient_enrollment"
+    assert await Enrollment.find(query).to_list() == []
