@@ -210,15 +210,21 @@ async def build_billing_snapshot(
     )
 
     if postpaid:
-        credit_limit = max(
-            Decimal(0),
-            await resolve_credit_limit(
-                tenant_id,
-                asset=asset,
-                user_id=user_id,
-                workspace_id=workspace_id,
-                variant=variant,
-            ),
+        # Only the assets the tenant lends (coins by default) have credit
+        # headroom; every other asset is paid from what the user has.
+        credit_limit = (
+            max(
+                Decimal(0),
+                await resolve_credit_limit(
+                    tenant_id,
+                    asset=asset,
+                    user_id=user_id,
+                    workspace_id=workspace_id,
+                    variant=variant,
+                ),
+            )
+            if asset in await Configuration.borrowable(tenant_id)
+            else Decimal(0)
         )
         remaining_headroom = max(Decimal(0), credit_limit - debt)
         # create_usage refuses every usage while debt is overdue, so nothing
