@@ -82,8 +82,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         if invoice_scheduler_enabled():
             scheduler = create_invoice_scheduler()
             scheduler.start()
-        if scheduler is not None and session_reconciler.reconciler_enabled():
+        if session_reconciler.reconciler_enabled():
             # Sessions that never finished, and settles without an outcome.
+            # It does not depend on the invoice job being on.
+            if scheduler is None:
+                scheduler = session_reconciler.new_scheduler()
+                scheduler.start()
             session_reconciler.add_reconciler_job(scheduler)
         mark_lifespan_startup_complete()
         try:

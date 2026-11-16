@@ -171,6 +171,11 @@ async def run_reconciler() -> None:
         logger.warning("session.reconcile_pass %s", counts)
 
 
+def new_scheduler() -> AsyncIOScheduler:
+    """Return a scheduler for the pass when the app has no other one."""
+    return AsyncIOScheduler(timezone="UTC")
+
+
 def add_reconciler_job(scheduler: AsyncIOScheduler) -> None:
     """Add the pass to the app's scheduler (see ``server.server``)."""
     scheduler.add_job(

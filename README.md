@@ -144,5 +144,5 @@ a draw has no outcome, another usage of the operation pays its full price; if
 the replay then confirms the draw, those units are paid in both and
 `session.paid_twice` names the user for a manual refund. A session that
 reports more units than its cap is charged for them on the fallback (which
-may be refused: `session.fallback_unpaid`). The reconciler runs only where
-the invoice scheduler runs.
+may be refused: `session.fallback_unpaid`). The reconciler is off under
+tests (`TESTING`, pytest), like the invoice scheduler.

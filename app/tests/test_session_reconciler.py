@@ -457,3 +457,29 @@ async def test_an_operation_record_is_not_needed_to_settle(
     await reconciler.reconcile(now=later())
 
     assert await spent(payer.uid, SECONDS) == 25
+
+
+async def test_the_pass_is_a_scheduler_job_of_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Off under tests, like the invoice scheduler; on in a deploy.
+    assert reconciler.reconciler_enabled() is False
+    monkeypatch.delitem(__import__("sys").modules, "pytest")
+    monkeypatch.delenv("TESTING", raising=False)
+    assert reconciler.reconciler_enabled() is True
+    monkeypatch.setenv("SESSION_RECONCILER_ENABLED", "false")
+    assert reconciler.reconciler_enabled() is False
+
+    scheduler = reconciler.new_scheduler()
+    reconciler.add_reconciler_job(scheduler)
+
+    [job] = scheduler.get_jobs()
+    assert job.id == "settle-metered-sessions"
+    assert job.func is reconciler.run_reconciler
+
+    # A failing pass never raises into the scheduler.
+    async def broken() -> dict[str, int]:  # ruff: ignore[unused-async] -- replaces an async function
+        raise ConnectionError
+
+    monkeypatch.setattr(reconciler, "reconcile", broken)
+    await reconciler.run_reconciler()
