@@ -250,7 +250,7 @@ async def set_drawn(
     )
 
 
-async def _ensure(tenant_id: str, user_id: str, asset: str, operation_key: str) -> None:
+async def ensure(tenant_id: str, user_id: str, asset: str, operation_key: str) -> None:
     now = _now()
     try:
         await _collection().update_one(
@@ -307,13 +307,13 @@ async def reserve_charge(
     None: the operation takes no more parts of this ``kind`` (or its window
     is over); the caller charges the part on its own, in full.
     """
-    await _ensure(tenant_id, user_id, asset, operation_key)
+    await ensure(tenant_id, user_id, asset, operation_key)
     collection = _collection()
     record_id = doc_id(tenant_id, user_id, asset, operation_key)
     for _ in range(_MAX_TRIES):
         doc = await collection.find_one({"_id": record_id})
         if doc is None:  # pragma: no cover - made just above
-            await _ensure(tenant_id, user_id, asset, operation_key)
+            await ensure(tenant_id, user_id, asset, operation_key)
             continue
         covered = covered_units(doc, confirmed_only=not count_open_claims)
         for charge in doc.get("charges") or []:

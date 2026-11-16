@@ -304,3 +304,29 @@ async def test_sessions_can_be_listed_for_support(api: httpx.AsyncClient) -> Non
     assert one.status_code == 200, one.text
     assert one.json()["billing"] == "subscription"
     assert one.json()["asset"] == SECONDS
+
+
+async def test_an_operation_exists_from_the_moment_its_session_opens(
+    api: httpx.AsyncClient,
+) -> None:
+    # A service asks "is this an operation saas keeps?" before it charges the
+    # file of a dictation. The live session may not be settled yet.
+    user = a_user()
+    operation = f"dictation-{uuid4()}"
+    await give(user.uid, SECONDS, 60)
+    await give(user.uid, COIN, 100)
+    url = f"/operations/{operation}/coverage?asset={SECONDS}&user_id={user.uid}"
+    assert (await api.get(url)).json()["exists"] is False
+
+    await api.post("/sessions", json=body(user, operation_key=operation))
+
+    coverage = (await api.get(url)).json()
+    assert coverage["exists"] is True
+    assert float(coverage["covered_units"]) == pytest.approx(0)
+    assert coverage["parts"] == 0
+    # A refused session opens nothing.
+    poor = a_user()
+    refused = await api.post("/sessions", json=body(poor, operation_key=operation))
+    assert refused.json()["billing"] == "refused"
+    poor_url = f"/operations/{operation}/coverage?asset={SECONDS}&user_id={poor.uid}"
+    assert (await api.get(poor_url)).json()["exists"] is False

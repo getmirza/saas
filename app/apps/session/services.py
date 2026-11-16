@@ -277,6 +277,13 @@ async def open_session(
         session.lease_until = None
         session.hold_until = None
     await session.save()
+    if session.operation_key and session.billing != "refused":
+        # The operation exists from now on, not only when a part is settled:
+        # a service that charges another usage of it meanwhile (the file of
+        # a dictation) must find it.
+        await operations.ensure(
+            tenant_id, user_id, session.asset, session.operation_key
+        )
     logger.info(
         "session.opened tenant=%s user=%s session=%s asset=%s billing=%s reason=%s "
         "units_available=%g cap_units=%s operation=%s",
