@@ -518,9 +518,54 @@ async def test_a_session_that_lost_its_slot_to_a_full_limit_goes_to_the_fallback
     assert (beaten.billing, beaten.reason) == ("fallback", "session_limit")
     assert beaten.slot is None
     assert await services.live_sessions(TENANT, user.uid, SECONDS) == 2
+    assert beaten.subscription_units == pytest.approx(30)
+    # The 30 s it used while it was a subscription session are drawn from the
+    # units; only the 10 s after the switch go to the fallback.
     done = await services.finish(beaten, 40, f"finish-{uuid4()}")
-    assert done.asset_units_drawn == 0
-    assert done.fallback_amount == pytest.approx(coins_for(40))
+    assert done.asset_units_drawn == pytest.approx(30)
+    assert done.fallback_units == pytest.approx(10)
+    assert done.fallback_amount == pytest.approx(coins_for(10))
+    assert await spent(user.uid, SECONDS) == pytest.approx(30)
+
+
+async def test_a_switched_session_draws_only_the_units_that_are_left() -> None:
+    user = a_user()
+    await give(user.uid, SECONDS, 20)
+    await give(user.uid, COIN, 100)
+    first = await open_session(user)
+    await open_session(user)
+    await _lose_slot(first)
+    await open_session(user)
+    beaten = await services.heartbeat(first, 30)
+    assert beaten.billing == "fallback"
+
+    # 30 s were used before the switch, but only 20 s of units are left: the
+    # rest of those 30 s and the 5 s after the switch go to the fallback.
+    done = await services.finish(beaten, 35, f"finish-{uuid4()}")
+
+    assert done.asset_units_drawn == pytest.approx(20)
+    assert done.fallback_amount == pytest.approx(coins_for(15))
+
+
+async def test_a_switched_session_of_an_operation_is_charged_once() -> None:
+    user = a_user()
+    operation = f"dictation-{uuid4()}"
+    await give(user.uid, SECONDS, 3600)
+    await give(user.uid, COIN, 100)
+    first = await open_session(user, operation=operation)
+    await open_session(user)
+    await _lose_slot(first)
+    await open_session(user)
+    beaten = await services.heartbeat(first, 30)
+    await services.finish(beaten, 40, f"finish-{uuid4()}")
+
+    # The retry replays the same 40 s: the 30 s drawn and the 10 s paid in
+    # coins cover it.
+    again = await run(user, 40, operation=operation)
+
+    assert await spent(user.uid, SECONDS) == pytest.approx(30)
+    assert await spent(user.uid, COIN) == pytest.approx(coins_for(10))
+    assert again.covered_units == pytest.approx(30)
 
 
 # --- 8. a stale copy of a session --------------------------------------------
@@ -571,3 +616,51 @@ async def test_a_heartbeat_during_a_settle_is_not_lost_or_undone() -> None:
     assert (done.status, late.status) == ("finished", "finished")
     assert late.finish_units == pytest.approx(25)
     assert late.asset_units_drawn == pytest.approx(25)
+
+
+# --- a given-up session that another worker settled -------------------------
+
+
+async def test_giving_up_frees_the_reservation_only_when_the_session_was_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user = a_user()
+    user.operation = f"dictation-{uuid4()}"
+    await give(user.uid, COIN, 100)
+    session = await open_session(user, operation=user.operation)
+    await services._sessions().update_one(
+        {"uid": session.uid},
+        {
+            "$set": {
+                "status": "settling",
+                "finish_key": "finish-given-up-1",
+                "finish_units": 25.0,
+                "due_at": services._now(),
+                "tries": services.RECONCILE_MAX_TRIES - 1,
+            }
+        },
+    )
+    settle = services.settle
+    released: list[str] = []
+    release = services.release_reserved
+
+    async def settled_by_another_worker(stale: MeteredSession) -> MeteredSession:
+        # Another worker settles it; this one fails on its last try.
+        await settle(await MeteredSession.find_one({"uid": stale.uid}))
+        raise ConnectionError
+
+    async def spy(target: MeteredSession) -> None:
+        released.append(target.uid)
+        await release(target)
+
+    monkeypatch.setattr(services, "settle", settled_by_another_worker)
+    monkeypatch.setattr(services, "release_reserved", spy)
+
+    await reconciler.reconcile(now=services._now() + timedelta(minutes=1))
+
+    stored = await MeteredSession.find_one({"uid": session.uid})
+    assert stored.status == "finished"
+    assert released == []
+    # The 25 s it paid still count: the file of the same audio is covered.
+    record = await operations.find(TENANT, user.uid, SECONDS, user.operation)
+    assert operations.fallback_units(record) == pytest.approx(25)

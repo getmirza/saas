@@ -126,7 +126,9 @@ finish key: a finish key used again cannot return another session's usages.
 **Slot lost.** A session without a heartbeat for 90 s loses its slot. When
 its next heartbeat finds the slot taken, it takes a free one; when the limit
 is full the heartbeat answers `billing: fallback` (`reason: session_limit`)
-and the session is paid by the fallback from then on. If the fallback cannot
+and the session is paid by the fallback from then on: the units it had
+used by then are still drawn from the asset, only the later ones go to the
+fallback. If the fallback cannot
 pay, `cap_units` is set to the units used, so the caller ends it.
 
 **Borrowing.** `Configuration.borrowable_assets` (default `["coin"]`) names

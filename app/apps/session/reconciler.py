@@ -117,12 +117,15 @@ async def _settle_one(doc: dict[str, Any], now: datetime) -> bool | None:
             exc_info=True,
         )
         if last:
-            await services._sessions().update_one(
+            given_up = await services._sessions().update_one(
                 {"uid": doc["uid"], "status": "settling"},
                 {"$set": {"status": "failed", "due_at": None}},
             )
-            # What it reserved in its operation was never paid.
-            await services.release_reserved(session)
+            if given_up.modified_count:
+                # What it reserved in its operation was never paid. Only when
+                # this write failed the session: another worker may have
+                # settled it meanwhile, and then its charge was paid.
+                await services.release_reserved(session)
             # A person must look: this session was never charged in full.
             logger.error(  # ruff: ignore[error-instead-of-exception] - summary line
                 "session.reconcile_gave_up tenant=%s user=%s session=%s tries=%d",

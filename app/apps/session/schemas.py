@@ -129,6 +129,9 @@ class MeteredSessionSchema(TenantUserEntitySchema):
     status: Status = "open"
     units_available: float = 0.0
     cap_units: float | None = None
+    # Set when a subscription session lost its slot and went on on the
+    # fallback: the units it had used by then are still drawn from the asset.
+    subscription_units: float | None = None
     # Units nothing else pays (a capped session): other sessions of the user
     # get only what is not reserved. Counted until ``hold_until``.
     reserved_units: float = 0.0

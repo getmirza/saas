@@ -321,6 +321,9 @@ async def _regain_slot(session: MeteredSession, now: datetime) -> None:
             "$set": {
                 "billing": "fallback",
                 "reason": "session_limit",
+                # What it used as a subscription session stays paid from the
+                # units; only what comes after goes to the fallback.
+                "subscription_units": float(fresh.units_used),
                 "slot": None,
                 "reserved_units": 0.0,
                 "hold_until": None,
@@ -550,7 +553,9 @@ async def _fallback_share(
 ) -> tuple[float, float]:
     """Return (units the session pays on the fallback asset, units covered)."""
     key = _key(session, "fallback")
-    own = session.billing == "subscription"
+    # A session that drew (or tried to draw) units itself: its claim in the
+    # operation is its own, and open draws of the operation will be settled.
+    own = session.billing == "subscription" or bool(session.subscription_units)
     if session.operation_key and (in_operation or not own):
         charge = await operations.reserve_charge(
             session.tenant_id,
@@ -650,9 +655,14 @@ async def _settle(session: MeteredSession) -> MeteredSession:
     rules = await asset_rules(session.tenant_id, session.asset)
     units = round(float(session.finish_units or 0.0), _UNITS)
     drawn, in_operation = 0.0, False
-    if session.billing == "subscription" and units > 0:
+    # The units the asset pays: all of a subscription session, and of one
+    # that went to the fallback mid-way those it had used by then.
+    asset_units = units
+    if session.billing != "subscription":
+        asset_units = round(min(units, session.subscription_units or 0.0), _UNITS)
+    if asset_units > 0:
         if session.asset_units_drawn is None:
-            drawn, in_operation = await _draw_part(session, units, rules)
+            drawn, in_operation = await _draw_part(session, asset_units, rules)
             await _set(
                 session, {"asset_units_drawn": drawn, "in_operation": in_operation}
             )
