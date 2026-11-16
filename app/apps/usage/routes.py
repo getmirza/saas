@@ -18,7 +18,7 @@ from apps.enrollment.models import Enrollment
 from utils.access import own_ids, require_own_or_scope, require_scope
 from utils.not_found import NotFoundIs404Mixin
 
-from . import usage_lock
+from . import usage_lock, usage_parts
 from .actor import usage_actor
 from .models import Usage
 from .refunds import RefundConflictError, plan_reversal, refund_logger
@@ -165,20 +165,31 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
         postpaid = await Configuration.is_postpaid(user.tenant_id)
         variant = data.variant or None
 
-        item = await record_usage(
-            tenant_id=user.tenant_id,
-            user_id=user_id,
-            asset=data.asset,
-            amount=data.amount,
-            variant=variant,
-            enrollment_id=data.enrollment_id,
-            meta_data=data.meta_data,
-            borrow=borrow or postpaid,
-            workspace_id=workspace_id,
-            idempotency_key=data.idempotency_key,
-            actor_type=actor_type,
-            actor_id=actor_id,
-        )
+        # A part of an operation pays only what the operation's other parts
+        # have not paid (see usage_parts).
+        part = await usage_parts.price(user.tenant_id, user_id, data)
+        if part.covered:
+            return JSONResponse(part.covered_body(user.tenant_id, user_id, data))
+        try:
+            item = await record_usage(
+                tenant_id=user.tenant_id,
+                user_id=user_id,
+                asset=data.asset,
+                amount=part.amount,
+                variant=variant,
+                enrollment_id=data.enrollment_id,
+                meta_data=part.meta_data,
+                borrow=borrow or postpaid,
+                workspace_id=workspace_id,
+                idempotency_key=data.idempotency_key,
+                actor_type=actor_type,
+                actor_id=actor_id,
+            )
+        except BaseHTTPException as error:
+            if error.status_code < 500:
+                # Surely not recorded: the operation does not count it.
+                await part.release()
+            raise
         return item
 
     def _require_cancel_permission(self, user: UserData, item: Usage) -> None:

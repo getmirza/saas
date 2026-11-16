@@ -80,3 +80,69 @@ Shop sends `shop:<purchase>:<item>` so a retried delivery never grants a
 purchase twice. The unique index `tenant_idempotency_key_unique` is partial
 (string keys only), so existing enrollments are unaffected; Beanie creates it
 at startup.
+
+## Metered sessions
+
+Usage that runs over time (a live dictation, a call) is a *metered session*
+(`app/apps/session`). A service opens it, sends heartbeats, and finishes it;
+saas decides how it is paid and charges it. Nothing is specific to one asset
+or product: limits are tenant configuration.
+
+| Route | Purpose |
+|---|---|
+| `POST /sessions` | Open. Body: `user_id`, `workspace_id`, `asset`, `variant`, `operation_key` (optional), `fallback` `{asset, unit_price, precheck_units}`, `meta_data`. Answer: `session_id`, `billing`, `units_available`, `cap_units`, `reason`, `lease_seconds`. |
+| `POST /sessions/{id}/heartbeat` | `{units_used}`. Renews the 90 s lease (send one every 30 s). A `status` other than `open` means: stop. |
+| `POST /sessions/{id}/finish` | `{units_used, idempotency_key}`. Charges the session. Answer: `asset_units_drawn`, `covered_units`, `fallback_units`, `fallback_amount`, `fallback_unpaid`, `usages`, `settled`. Safe to repeat. |
+| `GET /operations/{key}/coverage?user_id=` | What an operation's parts have paid: confirmed `covered_units`, `pending_units`, `fallback_units`. |
+| `POST /usages` with `operation_key`, `units` (and `units_amount`) | A usage that is a part of an operation pays only the units not paid yet. Fully covered: `200` with `uid: null`, `amount: "0"`; nothing is recorded. |
+| `POST /enrollments/trial` | `{user_id, asset, quota, days}`. One `promotion` enrollment per user and asset for all time (key `trial:<asset>:<user_id>`); a repeat returns the first. |
+
+Access is as for usages: a person acts on their own units; a service that
+acts for a user needs a finance scope.
+
+**Billing.** `subscription`: the user has units of the asset (the workspace's
+enrollments, then the personal ones, as `create_usage` draws them) and a free
+slot; at the end the units are drawn up to what is left and the rest goes to
+the fallback asset at the caller's `unit_price`. `fallback` (`reason`
+`no_units` or `session_limit`): the fallback asset pays all of it. `refused`:
+nothing can pay. Units are never borrowed; the fallback asset follows the
+usual borrow rules (coin only). Overdue debt on the fallback asset does not
+stop a session the user's own units pay.
+
+**Cap.** When the fallback cannot pay, `cap_units` is the units available
+minus what the user's other sessions have reserved; the caller must end the
+session there. Under the asset's `min_cap_units` the session is refused.
+
+**Tenant configuration** (`Configuration.metered_assets`, per asset):
+`max_sessions` (sessions of one user at the same time; none = no limit),
+`min_cap_units`, `max_session_parts` (4), `max_usage_parts` (2). Example:
+`{"dictation_seconds": {"max_sessions": 2, "min_cap_units": 5}}`.
+
+**One operation, one charge.** Parts that name the same `operation_key`
+(a dictation's live links, which replay the same audio, and its file) cost
+what the largest part costs, in units and on the fallback asset together
+(`metered_operations`, kept 7 days). An operation takes `max_session_parts`
+session parts and `max_usage_parts` other usages; a part above that is
+charged on its own in full.
+
+**Never lost, never twice.** The amount is stored on the session (`asked`)
+before the usage is recorded; a replay records exactly that amount under the
+same idempotency key, whatever is left by then. The scheduler runs
+`apps.session.reconciler` every minute (`SESSION_RECONCILER_ENABLED`,
+`SESSION_RECONCILER_INTERVAL_SECONDS`): a session without a finish is settled
+with its last heartbeat's units when its lease is over; a settle that failed
+is tried again (oldest due first, 8 tries, then `status: failed`).
+
+**Logs:** `session.opened`, `session.settled`, `session.settle_failed`,
+`session.expired`, `session.reconciled`, `session.reconcile_failed`,
+`session.reconcile_gave_up` (error), `session.fallback_unpaid`,
+`session.uncovered`, `session.operation_closed`, `session.usage_part`,
+`session.paid_twice` (error), `session.finish_repeated`.
+
+**Known limits.** Units are not refunded by a cancelled fallback usage. While
+a draw has no outcome, another usage of the operation pays its full price; if
+the replay then confirms the draw, those units are paid in both and
+`session.paid_twice` names the user for a manual refund. A session that
+reports more units than its cap is charged for them on the fallback (which
+may be refused: `session.fallback_unpaid`). The reconciler runs only where
+the invoice scheduler runs.

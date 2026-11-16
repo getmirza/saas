@@ -3,7 +3,7 @@ from typing import Self
 
 from fastapi_mongo_base.schemas import TenantUserEntitySchema
 from fastapi_mongo_base.utils.bsontools import decimal_amount
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from apps.enrollment.schemas import Bundle
 
@@ -28,6 +28,15 @@ class UsageCreateSchema(BaseModel):
     variant: str | None = None
     meta_data: dict | None = None
     idempotency_key: str | None = None
+    # A usage that is a part of an operation (``apps.session.operations``):
+    # with ``units`` (how much of the operation it measures, for example the
+    # seconds of a file) it pays only the units no confirmed draw and no
+    # earlier fallback charge of the operation covers. ``units_amount`` is
+    # the part of ``amount`` that is for those units (default: all of it);
+    # the rest, for example a translation, is charged in full.
+    operation_key: str | None = Field(default=None, min_length=1, max_length=200)
+    units: Decimal | None = Field(default=None, gt=0)
+    units_amount: Decimal | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def validate_enrollment_id(self) -> Self:

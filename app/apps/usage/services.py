@@ -233,6 +233,46 @@ async def select_enrollment(
     return selected_enrollments, residual
 
 
+async def drawable_units(
+    tenant_id: str,
+    user_id: str,
+    asset: str,
+    *,
+    workspace_id: str | None = None,
+    variant: str | None = None,
+) -> Decimal:
+    """
+    Return what a usage could draw now without borrowing.
+
+    The same pools in the same order as ``create_usage``: the workspace's
+    enrollments, then the user's personal ones, each enrollment counted once.
+    Trial enrollments are left out, as ``create_usage`` leaves them out for
+    every usage that is not a coin transcription.
+    """
+    everything = Decimal("Infinity")
+    pool, _ = await select_enrollment(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        asset=asset,
+        amount=everything,
+        variant=variant or None,
+        workspace_id=workspace_id,
+    )
+    total = sum((quota for _, quota, _ in pool), Decimal(0))
+    if workspace_id:
+        personal, _ = await select_enrollment(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            asset=asset,
+            amount=everything,
+            variant=variant or None,
+            workspace_id=None,
+            exclude_ids={enrollment.uid for enrollment, *_ in pool},
+        )
+        total += sum((quota for _, quota, _ in personal), Decimal(0))
+    return total
+
+
 async def create_usage(
     tenant_id: str,
     user_id: str,
