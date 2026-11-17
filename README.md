@@ -94,6 +94,7 @@ or product: limits are tenant configuration.
 | `POST /sessions/{id}/heartbeat` | `{units_used}`. Renews the 90 s lease (send one every 30 s). A `status` other than `open` means: stop. |
 | `POST /sessions/{id}/finish` | `{units_used, idempotency_key}`. Charges the session. Answer: `asset_units_drawn`, `covered_units`, `fallback_units`, `fallback_amount`, `fallback_unpaid`, `usages`, `settled`. Safe to repeat. |
 | `GET /sessions/{id}` | Read one session (services and support; needs a scope). |
+| `GET /sessions/summary?asset=` | What a user has of the asset, for an app: `units_left`, `expire_at` (when the last enrollment with units ends; null if none or one never ends), `live_sessions`, `max_sessions`. A person reads their own; another user needs a read scope. |
 | `GET /operations/{key}/coverage?asset=&user_id=` | What an operation's parts have paid: confirmed `covered_units`, `pending_units`, `fallback_units`. Needs a scope. |
 | `POST /usages` with `operation_key`, `operation_asset`, `units`, `idempotency_key` (and `units_amount`) | A usage that is a part of an operation pays only the units not paid yet. The four fields go together (422 otherwise). Fully covered: `200` with `uid: null`, `amount: "0"`; nothing is recorded. Needs a scope. |
 | `POST /enrollments/trial` | `{user_id, asset, quota, days}`. One `promotion` enrollment per user and asset for all time (key `trial:<asset>:<user_id>`); a repeat returns the first. |

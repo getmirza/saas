@@ -14,6 +14,7 @@ from utils.not_found import NotFoundIs404Mixin
 from . import operations, services
 from .models import MeteredSession
 from .schemas import (
+    AssetSummarySchema,
     CoverageSchema,
     FinishResponseSchema,
     FinishSchema,
@@ -65,6 +66,13 @@ class SessionRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             create_route=False,
             update_route=False,
             delete_route=False,
+        )
+        # Before "/{uid}", so that "summary" is not read as a session id.
+        self.router.add_api_route(
+            "/summary",
+            self.summary,
+            methods=["GET"],
+            response_model=AssetSummarySchema,
         )
         self.router.add_api_route(
             "/{uid:str}",
@@ -137,6 +145,37 @@ class SessionRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             cap_units=None if session.cap_units is None else _units(session.cap_units),
             reason=session.reason,
             lease_seconds=services.LEASE_SECONDS,
+        )
+
+    async def summary(
+        self,
+        request: Request,
+        asset: str,
+        user_id: str | None = None,
+        workspace_id: str | None = None,
+        variant: str | None = None,
+    ) -> AssetSummarySchema:
+        """
+        Return the units left of an asset, their end, and the live sessions.
+
+        A person reads their own; anyone else's needs a read scope.
+        """
+        user = await self.get_user(request)
+        user_id = user_id or user.uid
+        workspace_id = workspace_id or getattr(user, "workspace_id", None)
+        require_own_or_scope(
+            user,
+            self.resource_path,
+            "read",
+            user_id=user_id,
+            workspace_id=workspace_id,
+        )
+        return await services.asset_summary(
+            user.tenant_id,
+            user_id,
+            asset,
+            workspace_id=workspace_id,
+            variant=variant or None,
         )
 
     async def _driven_by(self, user: UserData, uid: str) -> MeteredSession:
