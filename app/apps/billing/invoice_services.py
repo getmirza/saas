@@ -12,10 +12,10 @@ from pymongo.errors import DuplicateKeyError
 from apps.billing.settlement import enrollment_debt
 from apps.billing.settlement import fresh_leftovers as _fresh_leftovers
 from apps.config.models import Configuration
-from apps.enrollment.billing_snapshot import debt_by_enrollment
 from apps.enrollment.billing_scope import scope_query, scope_workspace
+from apps.enrollment.billing_snapshot import debt_by_enrollment
 from apps.enrollment.models import Enrollment
-from apps.enrollment.schemas import AcquisitionType, Bundle
+from apps.enrollment.schemas import AcquisitionType
 
 from . import run_lock
 from .invoice_models import Invoice

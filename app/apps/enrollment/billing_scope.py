@@ -22,9 +22,10 @@ def resolve_billing_scope(
     treat that as personal scope too.
     """
     scoped_workspace = workspace_id
-    if scoped_workspace and str(scoped_workspace) == str(authenticated_user_id):
-        scoped_workspace = None
-    elif scoped_workspace and user_id and str(scoped_workspace) == str(user_id):
+    if scoped_workspace and (
+        str(scoped_workspace) == str(authenticated_user_id)
+        or (user_id and str(scoped_workspace) == str(user_id))
+    ):
         scoped_workspace = None
 
     if scoped_workspace:
