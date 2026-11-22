@@ -151,6 +151,11 @@ def is_unusable(enrollment: Enrollment, now: datetime) -> bool:
     )
 
 
+def decimal_string(value: Decimal) -> str:
+    """A Decimal as a plain string without exponent or trailing zeros (``10``)."""
+    return format(value.normalize(), "f") if value else "0"
+
+
 def is_expired(enrollment: Enrollment, now: datetime) -> bool:
     """A pack (not a credit entry) whose end date has passed."""
     return (
@@ -376,6 +381,10 @@ class ReversalPlan:
     manual_credit: bool = False
     # Lock keys held by the cancel; a redirect target must be one of them.
     lockable: set[str] | None = None
+    # The cancel contract (see ``contract``): coins by what became of them.
+    returned: Decimal = Decimal(0)  # restored in a form the user can spend
+    manual: Decimal = Decimal(0)  # invoiced part still owed to the user
+    unusable: Decimal = Decimal(0)  # written to a pack that cannot be spent
 
     def meta_data(self, original: dict | None) -> dict | None:
         extra: dict = {}
@@ -388,7 +397,41 @@ class ReversalPlan:
             extra["refund_no_active_pack"] = self.no_active_pack
         if self.manual_credit:
             extra["manual_credit_needed"] = True
-        return {**(original or {}), **extra} if extra else original
+        extra["refund_result"] = self.contract()
+        return {**(original or {}), **extra}
+
+    def contract(self) -> dict:
+        """
+        The stable cancel contract, version 1, stored on the reversal so a
+        replay returns the same numbers. The three amounts add up to the refund.
+
+        ``returned_coins``: ONLY the spendable value restored (debt cleared +
+        wallet pack + coins redirected to an active pack); never counts
+        ``unusable_coins``. ``manual_credit_coins``: the invoiced part still
+        owed to the user. ``unusable_coins``: coins written only to an expired,
+        inactive or deleted pack (the fallback): they cannot be spent.
+        ``usable``: ``unusable_coins`` is zero.
+        ``outcome``: ``partial`` (something spendable returned AND something
+        owed or unusable), ``manual_credit`` (nothing returned, a part owed),
+        ``unusable_fallback`` (nothing returned, only unusable coins),
+        ``restored`` (everything returned and spendable).
+        """
+        if self.returned > 0 and (self.unusable > 0 or self.manual > 0):
+            outcome = "partial"
+        elif self.manual > 0:
+            outcome = "manual_credit"
+        elif self.unusable > 0:
+            outcome = "unusable_fallback"
+        else:
+            outcome = "restored"
+        return {
+            "refund_contract": 1,
+            "returned_coins": decimal_string(self.returned),
+            "manual_credit_coins": decimal_string(self.manual),
+            "unusable_coins": decimal_string(self.unusable),
+            "usable": self.unusable <= 0,
+            "outcome": outcome,
+        }
 
     async def leftover_of(self, entry: Enrollment) -> list[Bundle]:
         # From the database, never the cache: a refund decides from the source
@@ -483,9 +526,11 @@ async def _build(
         if not entry:
             continue
         key = f"{cancel_key}:{entry.uid}"
-        if is_unusable(entry, now) and await _redirect_expired(
+        unusable = is_unusable(entry, now)
+        if unusable and await _redirect_expired(
             plan, item, entry, consumption.amount, allow=allow
         ):
+            plan.returned += consumption.amount
             await _plan_wallet(item, entry, Decimal(0), key)
             continue
         leftover, kept = refund_entry(
@@ -506,6 +551,12 @@ async def _build(
         elif kept:
             wallet_amount = Decimal(kept["amount"])
             kept["given_as"] = "wallet"
+        owed = Decimal(kept["amount"]) if kept and kept["reason"] == INVOICED else 0
+        if unusable:
+            plan.unusable += consumption.amount
+        else:
+            plan.manual += owed
+            plan.returned += consumption.amount - owed
         wallet_id = await _plan_wallet(item, entry, wallet_amount, key)
         if kept and wallet_id:
             kept["wallet_entry_id"] = wallet_id

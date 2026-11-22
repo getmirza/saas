@@ -311,7 +311,9 @@ async def test_a_full_refund_leaves_the_reversal_metadata_unchanged(
 
     reversal = await _cancel(authenticated_client, usage)
 
-    assert reversal["meta_data"] == {"service": "ocr"}
+    # The original metadata is untouched; the cancel adds only its result.
+    assert reversal["meta_data"]["service"] == "ocr"
+    assert set(reversal["meta_data"]) == {"service", "refund_result"}
 
 
 @pytest.mark.asyncio

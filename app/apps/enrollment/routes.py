@@ -227,6 +227,7 @@ class EnrollmentRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter)
             user_id=scoped_user_id,
             workspace_id=scoped_workspace_id,
             variant=variant,
+            cached=True,  # display and pre-check; a spend decides from MongoDB
         )
 
         logging.info(

@@ -38,9 +38,13 @@ async def prepaid_leftover(
     user_id: str | None = None,
     workspace_id: str | None = None,
     variant: str | None = None,
+    fresh: bool = True,
 ) -> Decimal:
     """
     Consumable balance from purchased/gifted/etc.
+
+    ``fresh`` (the default) reads MongoDB: a spend decides from it. Display
+    passes ``fresh=False`` to use the cache.
 
     Supports volume-only (no expire_at), duration-only (expire_at), or both —
     all via active enrollment window + bundle leftover.
@@ -71,7 +75,7 @@ async def prepaid_leftover(
         for e in enrollments
         if not (e.meta_data and e.meta_data.get("settlement_only"))
     ]
-    leftovers = await Enrollment.get_leftover_bundles_map(enrollments)
+    leftovers = await Enrollment.get_leftover_bundles_map(enrollments, fresh=fresh)
     return sum(
         (
             bundle.quota
@@ -90,14 +94,16 @@ async def outstanding_debt(
     user_id: str | None = None,
     workspace_id: str | None = None,
     variant: str | None = None,
+    fresh: bool = True,
 ) -> Decimal:
-    """Unsettled consumption on borrowed enrollments."""
+    """Unsettled consumption on borrowed enrollments (``fresh``: from MongoDB)."""
     debts = await debt_by_enrollment(
         tenant_id=tenant_id,
         asset=asset,
         user_id=user_id,
         workspace_id=workspace_id,
         variant=variant,
+        fresh=fresh,
     )
     return sum((debt for _, debt in debts), Decimal(0))
 
@@ -109,12 +115,13 @@ async def debt_by_enrollment(
     user_id: str | None = None,
     workspace_id: str | None = None,
     variant: str | None = None,
-    fresh: bool = False,
+    fresh: bool = True,
 ) -> list[tuple[Enrollment, Decimal]]:
     """
     Each unpaid borrowed enrollment in scope with its unsettled debt.
 
-    ``fresh`` reads the database, not the cache (an invoice run writes from it).
+    ``fresh`` (the default) reads the database: a credit decision or an invoice
+    run writes from it. Display passes ``fresh=False``.
     """
     scope: dict[str, object] = {
         "tenant_id": tenant_id,
@@ -147,7 +154,11 @@ async def debt_by_enrollment(
 
 
 async def _overdue_debt_exists(
-    tenant_id: str, user_id: str | None, workspace_id: str | None
+    tenant_id: str,
+    user_id: str | None,
+    workspace_id: str | None,
+    *,
+    fresh: bool = True,
 ) -> bool:
     overdue = [
         enrollment
@@ -156,7 +167,7 @@ async def _overdue_debt_exists(
         )
         if not enrollment.is_deleted
     ]
-    leftovers = await Enrollment.get_leftover_bundles_map(overdue)
+    leftovers = await Enrollment.get_leftover_bundles_map(overdue, fresh=fresh)
     for enrollment in overdue:
         for asset in {bundle.asset for bundle in enrollment.bundles}:
             owed = await enrollment_debt(
@@ -174,7 +185,16 @@ async def build_billing_snapshot(
     user_id: str | None = None,
     workspace_id: str | None = None,
     variant: str | None = None,
+    cached: bool = False,
 ) -> QuotasResponseSchema:
+    """
+    The balance, debt and credit headroom of one asset.
+
+    By default every number is read from MongoDB, because a spend authorizes
+    against it (credit limit, overdue check, balance) while holding the lock.
+    ``cached=True`` is for display only and may use Redis.
+    """
+    fresh = not cached
     variant = variant or None
     postpaid = await Configuration.is_postpaid(tenant_id)
     billing_mode: Literal["prepaid", "postpaid"] = (
@@ -189,6 +209,7 @@ async def build_billing_snapshot(
             user_id=user_id,
             workspace_id=workspace_id,
             variant=variant,
+            fresh=fresh,
         )
         debt = max(Decimal(0), debt)
 
@@ -196,7 +217,7 @@ async def build_billing_snapshot(
     # debt remains unsettled. A refunded credit entry owes 0 but stays unpaid
     # until a payment marks it; past its due date it must not block.
     has_overdue = debt > 0 and await _overdue_debt_exists(
-        tenant_id, user_id, workspace_id
+        tenant_id, user_id, workspace_id, fresh=fresh
     )
 
     leftover = max(
@@ -207,6 +228,7 @@ async def build_billing_snapshot(
             user_id=user_id,
             workspace_id=workspace_id,
             variant=variant,
+            fresh=fresh,
         ),
     )
 

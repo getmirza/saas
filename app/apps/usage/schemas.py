@@ -106,3 +106,22 @@ class UsageSchema(TenantUserEntitySchema):
     @classmethod
     def validate_amount(cls, value: Decimal) -> Decimal:
         return decimal_amount(value)
+
+
+class UsageCancelResponse(UsageSchema):
+    """
+    The success body of ``POST /usages/{uid}/cancel``: the reversal (every
+    existing field) plus the refund contract, version 1 (additive, versioned).
+
+    Null on a reversal saved before the contract existed: a consumer must then
+    treat the refund as not confirmed. ``replay_of`` is set only when
+    ``outcome`` is ``replay``.
+    """
+
+    refund_contract: int | None = None
+    returned_coins: str | None = None
+    manual_credit_coins: str | None = None
+    unusable_coins: str | None = None
+    usable: bool | None = None
+    outcome: str | None = None
+    replay_of: str | None = None
