@@ -21,11 +21,14 @@ from .billing_scope import resolve_billing_scope
 from .billing_snapshot import build_billing_snapshot
 from .models import Enrollment
 from .schemas import (
+    AcquisitionType,
+    Bundle,
     EnrollmentCreateSchema,
     EnrollmentDetailSchema,
     EnrollmentSchema,
     EnrollmentUpdateSchema,
     QuotasResponseSchema,
+    TrialCreateSchema,
 )
 
 # A claim younger than this is treated as a request still applying the side
@@ -178,6 +181,13 @@ class EnrollmentRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter)
             self.quotas,
             methods=["GET"],
             response_model=self.quotas_response_schema,
+            status_code=200,
+        )
+        self.router.add_api_route(
+            "/trial",
+            self.create_trial,
+            methods=["POST"],
+            response_model=self.schema,
             status_code=200,
         )
         super().config_routes(**kwargs)
@@ -440,6 +450,54 @@ class EnrollmentRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter)
         await apply_enrollment_side_effects(item, tenant_id=user.tenant_id)
         return self.schema(
             **item.model_dump(), leftover_bundles=await item.get_leftover_bundles()
+        )
+
+    async def create_trial(
+        self, request: Request, data: TrialCreateSchema
+    ) -> EnrollmentDetailSchema:
+        """
+        Grant a user's free trial of an asset, once.
+
+        A ``promotion`` enrollment of ``quota`` units for ``days`` days under
+        the idempotency key ``trial:<asset>:<user_id>``. A user gets one
+        trial per asset for all time: a repeated call (also with another
+        quota, or after the trial ended) returns the first one and grants
+        nothing. For services only, like every enrollment.
+        """
+        user = await self.get_user(request)
+        require_scope(user, self.resource_path, "create", user_id=data.user_id)
+        key = f"trial:{data.asset}:{data.user_id}"
+        existing = await self.model.get_by_idempotency_key(user.tenant_id, key)
+        if existing is None:
+            create = EnrollmentCreateSchema(
+                user_id=data.user_id,
+                bundles=[Bundle(asset=data.asset, quota=data.quota, unit=data.unit)],
+                duration=data.days,
+                acquisition_type=AcquisitionType.promotion,
+                meta_data={**(data.meta_data or {}), "trial": True},
+                idempotency_key=key,
+            )
+            item = self.model(tenant_id=user.tenant_id, **create.model_dump())
+            item.idempotency_fingerprint = request_fingerprint(create)
+            try:
+                await item.save()
+                existing = item
+                logging.info(
+                    "enrollment trial granted user=%s asset=%s quota=%s days=%s",
+                    data.user_id,
+                    data.asset,
+                    data.quota,
+                    data.days,
+                )
+            except DuplicateKeyError:
+                # A concurrent request with the same key won the insert.
+                existing = await self.model.get_by_idempotency_key(user.tenant_id, key)
+                if existing is None:
+                    raise
+        await apply_side_effects_once(existing, tenant_id=user.tenant_id)
+        return self.schema(
+            **existing.model_dump(),
+            leftover_bundles=await existing.get_leftover_bundles(),
         )
 
     async def _require_change_scope(

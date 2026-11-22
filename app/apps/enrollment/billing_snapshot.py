@@ -7,6 +7,7 @@ from typing import Literal
 from apps.billing.credit_limit import resolve_credit_limit
 from apps.billing.settlement import enrollment_debt
 from apps.config.models import Configuration
+from apps.enrollment.billing_scope import scope_query
 from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import AcquisitionType, QuotasResponseSchema
 from apps.enrollment.variant_matching import (
@@ -49,17 +50,17 @@ async def prepaid_leftover(
     all via active enrollment window + bundle leftover.
     """
     now = datetime.now()
-    scope: dict[str, object] = {"tenant_id": tenant_id, "is_deleted": False}
-    if workspace_id:
-        scope["workspace_id"] = workspace_id
-    elif user_id:
-        scope["user_id"] = user_id
+    scope: dict[str, object] = {
+        "tenant_id": tenant_id,
+        "is_deleted": False,
+        **scope_query(user_id, workspace_id),
+    }
 
     expire_clause = {"$or": [{"expire_at": {"$gt": now}}, {"expire_at": None}]}
     query: dict[str, object] = {
         **scope,
         "status": "active",
-        "start_at": {"$lt": now},
+        "start_at": {"$lte": now},
         "acquisition_type": {"$in": list(AcquisitionType.normal_types())},
         "bundles.asset": asset,
         "$and": [expire_clause, mongo_variant_hint(variant)],
@@ -122,11 +123,11 @@ async def debt_by_enrollment(
     ``fresh`` (the default) reads the database: a credit decision or an invoice
     run writes from it. Display passes ``fresh=False``.
     """
-    scope: dict[str, object] = {"tenant_id": tenant_id, "is_deleted": False}
-    if workspace_id:
-        scope["workspace_id"] = workspace_id
-    elif user_id:
-        scope["user_id"] = user_id
+    scope: dict[str, object] = {
+        "tenant_id": tenant_id,
+        "is_deleted": False,
+        **scope_query(user_id, workspace_id),
+    }
 
     query: dict[str, object] = {
         **scope,
@@ -232,15 +233,21 @@ async def build_billing_snapshot(
     )
 
     if postpaid:
-        credit_limit = max(
-            Decimal(0),
-            await resolve_credit_limit(
-                tenant_id,
-                asset=asset,
-                user_id=user_id,
-                workspace_id=workspace_id,
-                variant=variant,
-            ),
+        # Only the assets the tenant lends (coins by default) have credit
+        # headroom; every other asset is paid from what the user has.
+        credit_limit = (
+            max(
+                Decimal(0),
+                await resolve_credit_limit(
+                    tenant_id,
+                    asset=asset,
+                    user_id=user_id,
+                    workspace_id=workspace_id,
+                    variant=variant,
+                ),
+            )
+            if asset in await Configuration.borrowable(tenant_id)
+            else Decimal(0)
         )
         remaining_headroom = max(Decimal(0), credit_limit - debt)
         # create_usage refuses every usage while debt is overdue, so nothing

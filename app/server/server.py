@@ -17,6 +17,9 @@ from apps.billing.scheduler import (
     stop_invoice_scheduler,
 )
 from apps.enrollment.routes import router as enrollment_router
+from apps.session import reconciler as session_reconciler
+from apps.session import services as session_services
+from apps.session.routes import router as session_router
 from apps.usage.routes import (
     CacheUnavailableError,
     cache_unavailable_handler,
@@ -74,10 +77,18 @@ settings = config.Settings()
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     async with app_factory.lifespan(app=app, settings=settings):
+        await session_services.init_indexes()
         scheduler = None
         if invoice_scheduler_enabled():
             scheduler = create_invoice_scheduler()
             scheduler.start()
+        if session_reconciler.reconciler_enabled():
+            # Sessions that never finished, and settles without an outcome.
+            # It does not depend on the invoice job being on.
+            if scheduler is None:
+                scheduler = session_reconciler.new_scheduler()
+                scheduler.start()
+            session_reconciler.add_reconciler_job(scheduler)
         mark_lifespan_startup_complete()
         try:
             yield
@@ -101,7 +112,7 @@ async def health() -> dict[str, str]:
 
 server_router = APIRouter()
 
-for router in [enrollment_router, usage_router, invoice_router]:
+for router in [enrollment_router, usage_router, invoice_router, session_router]:
     server_router.include_router(router)
 
 app.include_router(server_router, prefix=config.Settings.base_path)

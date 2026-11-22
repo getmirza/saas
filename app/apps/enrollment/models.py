@@ -7,6 +7,7 @@ from fastapi_mongo_base.models import TenantUserEntity
 from pymongo import ASCENDING, IndexModel
 
 from . import leftover_cache
+from .billing_scope import scope_query
 from .schemas import AcquisitionType, Bundle, EnrollmentSchema
 
 IDEMPOTENCY_INDEX_NAME = "tenant_idempotency_key_unique"
@@ -131,7 +132,7 @@ class Enrollment(EnrollmentSchema, TenantUserEntity):
         base_query = {
             "tenant_id": tenant_id,
             "is_deleted": is_deleted,
-            "start_at": {"$lt": now},
+            "start_at": {"$lte": now},
             "status": "active",
             "$and": [
                 {
@@ -183,10 +184,7 @@ class Enrollment(EnrollmentSchema, TenantUserEntity):
             # unpaid: None or False sentinel (see EnrollmentSchema.validate_due_date)
             "paid_at": {"$in": [None, False]},
         }
-        if workspace_id:
-            query["workspace_id"] = workspace_id
-        elif user_id:
-            query["user_id"] = user_id
+        query.update(scope_query(user_id, workspace_id))
         return await cls.find(query).to_list()
 
     @classmethod
