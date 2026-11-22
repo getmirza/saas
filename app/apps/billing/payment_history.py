@@ -111,6 +111,9 @@ async def _sum_received_in_range(
             _received_quota(enrollment, asset=asset)
             for enrollment in enrollments
             if enrollment_matches_consumption(enrollment.variant, variant)
+            # A refund's wallet pack is the user's own coins coming back, not
+            # a purchase: it must not raise the credit limit.
+            and not (enrollment.meta_data or {}).get("wallet_refund")
         ),
         Decimal(0),
     )

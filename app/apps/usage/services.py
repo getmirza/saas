@@ -207,7 +207,10 @@ async def select_enrollment(
             if enrollment.acquisition_type != AcquisitionType.trial
         ]
 
-    leftovers = await Enrollment.get_leftover_bundles_map(active_enrollments)
+    # A spend writes a new leftover under the lock: it starts from the database.
+    leftovers = await Enrollment.get_leftover_bundles_map(
+        active_enrollments, fresh=True
+    )
     for enrollment in active_enrollments:
         using = await use_enrollment_quota(
             enrollment=enrollment,
@@ -225,6 +228,66 @@ async def select_enrollment(
             break
 
     return selected_enrollments, residual
+
+
+async def drawable_units(
+    tenant_id: str,
+    user_id: str,
+    asset: str,
+    *,
+    workspace_id: str | None = None,
+    variant: str | None = None,
+) -> Decimal:
+    """
+    Return what a usage could draw now without borrowing.
+
+    The same pools in the same order as ``create_usage``: the workspace's
+    enrollments, then the user's personal ones, each enrollment counted once.
+    Trial enrollments are left out, as ``create_usage`` leaves them out for
+    every usage that is not a coin transcription.
+    """
+    pool = await drawable_pool(
+        tenant_id, user_id, asset, workspace_id=workspace_id, variant=variant
+    )
+    return sum((quota for _, quota in pool), Decimal(0))
+
+
+async def drawable_pool(
+    tenant_id: str,
+    user_id: str,
+    asset: str,
+    *,
+    workspace_id: str | None = None,
+    variant: str | None = None,
+) -> list[tuple[Enrollment, Decimal]]:
+    """Return the enrollments ``drawable_units`` counts, with what each has left."""
+    everything = Decimal("Infinity")
+    pool, _ = await select_enrollment(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        asset=asset,
+        amount=everything,
+        variant=variant or None,
+        workspace_id=workspace_id,
+    )
+    found = [(enrollment, quota) for enrollment, quota, _ in pool]
+    if workspace_id:
+        personal, _ = await select_enrollment(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            asset=asset,
+            amount=everything,
+            variant=variant or None,
+            workspace_id=None,
+            exclude_ids={enrollment.uid for enrollment, *_ in pool},
+        )
+        found += [(enrollment, quota) for enrollment, quota, _ in personal]
+    return found
+
+
+async def _is_lent(tenant_id: str, asset: str, *, wanted: bool) -> bool:
+    """Tell whether the tenant lends this asset (configuration; coins by default)."""
+    return wanted and asset in await Configuration.borrowable(tenant_id)
 
 
 async def create_usage(
@@ -319,7 +382,8 @@ async def create_usage(
         enrollment_quotas.extend(personal_quotas)
         residual = personal_residual
 
-    if residual > 0 and (not borrow or not postpaid):
+    lent = await _is_lent(tenant_id, asset, wanted=bool(borrow and postpaid))
+    if residual > 0 and not lent:
         raise BaseHTTPException(
             status_code=402,
             error_code="insufficient_enrollment",

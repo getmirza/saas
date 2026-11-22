@@ -488,125 +488,148 @@ async def issue_monthly_invoices(
         return await _issue_period(lock, issue_time, period, tenant_id, result)
 
 
-async def _issue_period(  # ruff: ignore[complex-structure] -- one loop over scopes
+async def _issue_period(
     lock: run_lock.hold,
     issue_time: datetime,
     period: str,
     tenant_id: str | None,
     result: dict,
 ) -> dict:
+    from apps.usage import usage_lock  # usage imports billing; avoid a cycle
+
     configurations: dict[str, Configuration | None] = {}
     for scope in await _debt_scopes(tenant_id):
         await lock.renew()  # still ours? else stop before billing anything
-        open_invoices = await _open_invoices(scope)
-        try:
-            for open_invoice in reversed(open_invoices):  # oldest first
-                await _complete_interrupted_tagging(open_invoice)
-        except AlertFailed:
-            # Not tagged, so not safe to bill this scope again: skip it, retry
-            # next run, and go on with the other scopes.
-            logger.exception(
-                "invoice.recovery.alert_failed tenant=%s period=%s; scope skipped",
-                scope.tenant_id,
-                period,
-            )
-            result["skipped"] += 1
-            continue
-        if open_invoices and _covered_ids(open_invoices[0]) is None:
-            # Issued before invoices kept their row ids.
-            await _attach_untagged_debt(scope, open_invoices[0])
-
-        business_key = {**_invoice_scope_query(scope), "period_jalali": period}
-        if await Invoice.find_one(business_key) is not None:
-            result["skipped"] += 1
-            continue
-
-        # A debt on an open invoice is never billed again. Debt tagged with an
-        # invoice that is no longer open but is still unpaid is billed anew,
-        # so it never stays overdue without an invoice to pay.
-        open_ids = {invoice.uid for invoice in open_invoices}
-        scope_debts = await debt_by_enrollment(
-            tenant_id=scope.tenant_id,
-            user_id=None if scope.workspace_id else scope.user_id,
-            workspace_id=scope.workspace_id,
-            asset="coin",
-        )
-        # Debt can sit on an open invoice of another scope (issued before the
-        # scopes were split): never bill it again.
-        open_ids |= await _open_invoice_ids_of(
-            scope.tenant_id, [e.invoice_id for e, _ in scope_debts if e.invoice_id]
-        )
-        unbilled = [
-            (enrollment, debt)
-            for enrollment, debt in scope_debts
-            if debt > 0
-            and enrollment.invoice_id not in open_ids
-            # debt_by_enrollment reads a member's whole debt when no workspace
-            # is given, team debt included; the team's own scope bills that.
-            and _scope_workspace(enrollment) == scope.workspace_id
-        ]
-        debt = sum((debt for _, debt in unbilled), Decimal(0))
-        if debt <= 0:
-            result["skipped"] += 1
-            continue
-
-        if scope.tenant_id not in configurations:
-            configurations[scope.tenant_id] = await Configuration.get_config(
-                scope.tenant_id
-            )
-        configuration = configurations[scope.tenant_id]
-        rate = (
-            configuration.coin_unit_price_irr
-            if configuration is not None
-            else DEFAULT_COIN_UNIT_PRICE_IRR
-        )
-        due_days = (
-            configuration.invoice_due_days
-            if configuration is not None
-            else DEFAULT_INVOICE_DUE_DAYS
-        )
-        due_date = (issue_time + timedelta(days=due_days)).replace(tzinfo=None)
-        covered = [(enrollment.uid, str(row_debt)) for enrollment, row_debt in unbilled]
-        try:
-            row_lists = _row_lists(covered)
-        except RowListTooLarge as too_large:
-            _alert_row_list_too_large(scope, period, too_large)
-            result["skipped"] += 1
-            continue
-        try:
-            invoice = await Invoice(
-                tenant_id=scope.tenant_id,
-                user_id=scope.user_id,
-                workspace_id=scope.workspace_id,
-                period_jalali=period,
-                coin_amount=debt,
-                irr_amount=(debt * rate).quantize(Decimal("1")),
-                due_date=due_date,
-                meta_data=row_lists,
-            ).save()
-        except DuplicateKeyError:
-            # An overlapping run saved this scope's invoice first. Its invoice
-            # stands; finish its tagging if that run did not, and go on with
-            # the other scopes instead of ending the whole run.
-            logger.warning(
-                "invoice.issue.duplicate tenant=%s period=%s", scope.tenant_id, period
-            )
-            existing = await Invoice.find_one({
-                "tenant_id": scope.tenant_id,
-                "user_id": scope.user_id,
-                "workspace_id": scope.workspace_id,
-                "period_jalali": period,
-                "asset": "coin",
-            })
-            if existing is not None and existing.status == InvoiceStatus.pending:
-                await _complete_interrupted_tagging(existing)
-            result["skipped"] += 1
-            continue
-        await _bill_debt(
-            [enrollment.uid for enrollment, _ in unbilled], invoice.uid, due_date
-        )
-        result["issued"] += 1
+        # A refund (usage cancel) of this scope's debt must not run between
+        # reading the debt and tagging it with the invoice; otherwise the
+        # invoice bills a debt the refund has just cleared.
+        async with usage_lock.hold([_scope_lock_key(scope)]):
+            await _issue_for_scope(scope, period, issue_time, configurations, result)
     return result
+
+
+def _scope_lock_key(scope: _DebtScope) -> str:
+    if scope.workspace_id:
+        return f"{scope.tenant_id}:workspace:{scope.workspace_id}"
+    return f"{scope.tenant_id}:user:{scope.user_id}"
+
+
+async def _issue_for_scope(
+    scope: _DebtScope,
+    period: str,
+    issue_time: datetime,
+    configurations: dict[str, Configuration | None],
+    result: dict,
+) -> None:
+    open_invoices = await _open_invoices(scope)
+    try:
+        for open_invoice in reversed(open_invoices):  # oldest first
+            await _complete_interrupted_tagging(open_invoice)
+    except AlertFailed:
+        # Not tagged, so not safe to bill this scope again: skip it, retry
+        # next run, and go on with the other scopes.
+        logger.exception(
+            "invoice.recovery.alert_failed tenant=%s period=%s; scope skipped",
+            scope.tenant_id,
+            period,
+        )
+        result["skipped"] += 1
+        return
+    if open_invoices and _covered_ids(open_invoices[0]) is None:
+        # Issued before invoices kept their row ids.
+        await _attach_untagged_debt(scope, open_invoices[0])
+
+    business_key = {**_invoice_scope_query(scope), "period_jalali": period}
+    if await Invoice.find_one(business_key) is not None:
+        result["skipped"] += 1
+        return
+
+    # A debt on an open invoice is never billed again. Debt tagged with an
+    # invoice that is no longer open but is still unpaid is billed anew,
+    # so it never stays overdue without an invoice to pay.
+    open_ids = {invoice.uid for invoice in open_invoices}
+    scope_debts = await debt_by_enrollment(
+        fresh=True,
+        tenant_id=scope.tenant_id,
+        user_id=None if scope.workspace_id else scope.user_id,
+        workspace_id=scope.workspace_id,
+        asset="coin",
+    )
+    # Debt can sit on an open invoice of another scope (issued before the
+    # scopes were split): never bill it again.
+    open_ids |= await _open_invoice_ids_of(
+        scope.tenant_id, [e.invoice_id for e, _ in scope_debts if e.invoice_id]
+    )
+    unbilled = [
+        (enrollment, debt)
+        for enrollment, debt in scope_debts
+        if debt > 0
+        and enrollment.invoice_id not in open_ids
+        # debt_by_enrollment reads a member's whole debt when no workspace
+        # is given, team debt included; the team's own scope bills that.
+        and _scope_workspace(enrollment) == scope.workspace_id
+    ]
+    debt = sum((debt for _, debt in unbilled), Decimal(0))
+    if debt <= 0:
+        result["skipped"] += 1
+        return
+
+    if scope.tenant_id not in configurations:
+        configurations[scope.tenant_id] = await Configuration.get_config(
+            scope.tenant_id
+        )
+    configuration = configurations[scope.tenant_id]
+    rate = (
+        configuration.coin_unit_price_irr
+        if configuration is not None
+        else DEFAULT_COIN_UNIT_PRICE_IRR
+    )
+    due_days = (
+        configuration.invoice_due_days
+        if configuration is not None
+        else DEFAULT_INVOICE_DUE_DAYS
+    )
+    due_date = (issue_time + timedelta(days=due_days)).replace(tzinfo=None)
+    covered = [(enrollment.uid, str(row_debt)) for enrollment, row_debt in unbilled]
+    try:
+        row_lists = _row_lists(covered)
+    except RowListTooLarge as too_large:
+        _alert_row_list_too_large(scope, period, too_large)
+        result["skipped"] += 1
+        return
+    try:
+        invoice = await Invoice(
+            tenant_id=scope.tenant_id,
+            user_id=scope.user_id,
+            workspace_id=scope.workspace_id,
+            period_jalali=period,
+            coin_amount=debt,
+            irr_amount=(debt * rate).quantize(Decimal("1")),
+            due_date=due_date,
+            meta_data=row_lists,
+        ).save()
+    except DuplicateKeyError:
+        # An overlapping run saved this scope's invoice first. Its invoice
+        # stands; finish its tagging if that run did not, and go on with
+        # the other scopes instead of ending the whole run.
+        logger.warning(
+            "invoice.issue.duplicate tenant=%s period=%s", scope.tenant_id, period
+        )
+        existing = await Invoice.find_one({
+            "tenant_id": scope.tenant_id,
+            "user_id": scope.user_id,
+            "workspace_id": scope.workspace_id,
+            "period_jalali": period,
+            "asset": "coin",
+        })
+        if existing is not None and existing.status == InvoiceStatus.pending:
+            await _complete_interrupted_tagging(existing)
+        result["skipped"] += 1
+        return
+    await _bill_debt(
+        [enrollment.uid for enrollment, _ in unbilled], invoice.uid, due_date
+    )
+    result["issued"] += 1
 
 
 async def list_invoices(
