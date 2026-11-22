@@ -15,6 +15,7 @@ from apps.enrollment.billing_snapshot import debt_by_enrollment
 from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import AcquisitionType, Bundle
 
+from . import run_lock
 from .invoice_models import Invoice
 from .invoice_schemas import COVERED_COINS_KEY, COVERED_IDS_KEY, InvoiceStatus
 
@@ -512,10 +513,23 @@ async def issue_monthly_invoices(
     if not force and jalali_day != 1:
         return result
 
+    # One run at a time, whoever started it (scheduler or "issue now").
+    async with run_lock.hold() as lock:
+        return await _issue_period(lock, issue_time, period, tenant_id, result)
+
+
+async def _issue_period(
+    lock: run_lock.hold,
+    issue_time: datetime,
+    period: str,
+    tenant_id: str | None,
+    result: dict,
+) -> dict:
     from apps.usage import usage_lock  # usage imports billing; avoid a cycle
 
     configurations: dict[str, Configuration | None] = {}
     for scope in await _debt_scopes(tenant_id):
+        await lock.renew()  # still ours? else stop before billing anything
         # A refund (usage cancel) of this scope's debt must not run between
         # reading the debt and tagging it with the invoice; otherwise the
         # invoice bills a debt the refund has just cleared.
