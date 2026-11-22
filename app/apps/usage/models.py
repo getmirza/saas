@@ -1,8 +1,10 @@
+import time
 from datetime import datetime
 from typing import ClassVar, Self
 
 from beanie import Insert, Save, after_event
 from fastapi_mongo_base.models import TenantUserEntity
+from pydantic import Field
 from pymongo import ASCENDING, DESCENDING, IndexModel
 
 from apps.enrollment import leftover_cache
@@ -12,6 +14,13 @@ from .schemas import UsageSchema
 
 
 class Usage(UsageSchema, TenantUserEntity):
+    # A creation sequence (nanoseconds). MongoDB keeps datetimes to the
+    # millisecond, so two usages created in the same millisecond tie on
+    # ``created_at``; this breaks the tie in creation order. Usages are created
+    # under the usage lock, so the order is the order the leftover was chained.
+    # Older documents have none (they sort before any usage that has one).
+    seq: int = Field(default_factory=time.time_ns)
+
     class Settings:
         indexes: ClassVar[list[IndexModel]] = [
             *TenantUserEntity.Settings.indexes,
@@ -20,9 +29,16 @@ class Usage(UsageSchema, TenantUserEntity):
                 unique=True,
                 partialFilterExpression={"idempotency_key": {"$type": "string"}},
             ),
-            # Serves the latest-usage-per-enrollment lookup.
+            # Serves the latest-usage-per-enrollment lookup, tie-breaker
+            # included: ``$match`` on the enrollment ids, ``$sort`` by
+            # (created_at desc, seq desc). The former two-key index is a prefix
+            # of this one and can be dropped after the deploy.
             IndexModel(
-                [("consumptions.enrollment_id", ASCENDING), ("created_at", DESCENDING)]
+                [
+                    ("consumptions.enrollment_id", ASCENDING),
+                    ("created_at", DESCENDING),
+                    ("seq", DESCENDING),
+                ]
             ),
             IndexModel(
                 [
@@ -40,7 +56,7 @@ class Usage(UsageSchema, TenantUserEntity):
         # sorted by the creation time in descending order
         usages = (
             await cls.find({"consumptions.enrollment_id": enrollment_id})
-            .sort([("created_at", DESCENDING)])
+            .sort([("created_at", DESCENDING), ("seq", DESCENDING)])
             .to_list(1)  # Limit to the first result
         )
         # Return the first usage if it exists, otherwise return None
@@ -58,7 +74,7 @@ class Usage(UsageSchema, TenantUserEntity):
             return {}
         pipeline = [
             {"$match": {"consumptions.enrollment_id": {"$in": enrollment_ids}}},
-            {"$sort": {"created_at": DESCENDING}},
+            {"$sort": {"created_at": DESCENDING, "seq": DESCENDING}},
             {"$unwind": "$consumptions"},
             {"$match": {"consumptions.enrollment_id": {"$in": enrollment_ids}}},
             {

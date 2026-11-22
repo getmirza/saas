@@ -100,6 +100,22 @@ class EnrollmentCreateSchema(BaseModel):
         return value
 
 
+class TrialCreateSchema(BaseModel):
+    """A free trial of an asset: one per user and asset, for all time."""
+
+    user_id: str
+    asset: str
+    quota: Decimal = Field(gt=0)
+    days: int = Field(gt=0, le=366)
+    unit: str | None = None
+    meta_data: dict | None = None
+
+    @field_validator("quota", mode="before")
+    @classmethod
+    def validate_quota(cls, value: Decimal) -> Decimal:
+        return decimal_amount(value)
+
+
 class EnrollmentSchema(EnrollmentCreateSchema, TenantUserEntitySchema):
     # price: Decimal = Decimal(0)
     # acquisition_type: AcquisitionType = AcquisitionType.purchased

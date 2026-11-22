@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from datetime import datetime, timedelta
 from decimal import Decimal
 
@@ -13,9 +14,27 @@ from apps.config.models import Configuration
 from apps.enrollment.billing_snapshot import build_billing_snapshot
 from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import AcquisitionType, Bundle
+from apps.usage.models import Usage
 from apps.usage.services import create_usage
-from tests.constants import StaticData
 from tests.conftest import uid
+from tests.constants import StaticData
+
+MATRIX_USERS = [uid(i) for i in range(201, 212)]
+
+
+@pytest.fixture(autouse=True)
+async def remove_matrix_rows() -> AsyncIterator[None]:
+    """
+    Clean up even when a test fails before its own ``finally``.
+
+    Several tests create a pack before their ``try``; when the spend raised,
+    the pack stayed and test_enrollment_endpoint_list later counted it.
+    """
+    yield
+    owners = {"user_id": {"$in": MATRIX_USERS}}
+    await Enrollment.find(owners).delete()
+    await Usage.find(owners).delete()
+    await Configuration.find({"tenant_id": StaticData.tenant_id_1}).delete()
 
 
 async def _set_mode(

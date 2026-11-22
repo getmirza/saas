@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import Decimal
 
+from apps.enrollment.billing_scope import lock_keys, scope_query
 from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import AcquisitionType, Bundle
 
@@ -28,7 +29,7 @@ async def enrollment_debt(
     leftover_bundles: list[Bundle] | None = None,
 ) -> Decimal:
     if leftover_bundles is None:
-        leftover_bundles = await enrollment.get_leftover_bundles()
+        leftover_bundles = await enrollment.get_leftover_bundles(fresh=True)
     initial = sum(
         bundle.quota for bundle in enrollment.bundles if bundle.asset == asset
     )
@@ -38,6 +39,43 @@ async def enrollment_debt(
         if bundle.asset == asset
     )
     return max(Decimal(0), initial - current - _settled_debt(enrollment))
+
+
+async def fresh_leftovers(rows: list[Enrollment]) -> dict[str, list[Bundle]]:
+    """
+    Leftover bundles read from the database only, never from the Redis cache.
+
+    For anything that decides or writes money (tagging debt, marking an invoice
+    paid). TODO(PR #15 / #11): replace with
+    ``Enrollment.get_leftover_bundles_map(rows, fresh=True)`` once merged.
+    """
+    from apps.usage.models import Usage
+
+    if not rows:
+        return {}
+    latest = await Usage.get_latest_leftovers([row.uid for row in rows])
+    return {
+        row.uid: latest[row.uid][1] if row.uid in latest else row.bundles
+        for row in rows
+    }
+
+
+async def invoice_debt_remaining(*, tenant_id: str, invoice_id: str) -> Decimal:
+    """Coins still owed on the debt rows tagged with an invoice (database read)."""
+    rows = await Enrollment.find({
+        "tenant_id": tenant_id,
+        "invoice_id": invoice_id,
+        "acquisition_type": AcquisitionType.borrowed,
+        "paid_at": {"$in": [None, False]},
+        "is_deleted": False,
+    }).to_list()
+    leftovers = await fresh_leftovers(rows)
+    owed = Decimal(0)
+    for row in rows:
+        owed += await enrollment_debt(
+            row, asset="coin", leftover_bundles=leftovers[row.uid]
+        )
+    return owed
 
 
 async def settle_borrowed_debt(
@@ -70,10 +108,7 @@ async def settle_borrowed_debt(
 
     from apps.usage import usage_lock  # usage imports billing; avoid a cycle
 
-    keys = {f"{tenant_id}:user:{user_id}"}
-    if workspace_id:
-        keys.add(f"{tenant_id}:workspace:{workspace_id}")
-    async with usage_lock.hold(keys):
+    async with usage_lock.hold(lock_keys(tenant_id, user_id, workspace_id)):
         return await _settle(
             tenant_id=tenant_id,
             user_id=user_id,
@@ -95,11 +130,13 @@ async def _settle(
     variant: str | None,
     invoice_id: str | None,
 ) -> Decimal:
-    scope: dict[str, object] = {"tenant_id": tenant_id, "is_deleted": False}
-    if workspace_id:
-        scope["workspace_id"] = workspace_id
-    else:
-        scope["user_id"] = user_id
+    # Same personal/team rule as issuing: a payment settles the debt of the
+    # scope it was made in, never the other one.
+    scope: dict[str, object] = {
+        "tenant_id": tenant_id,
+        "is_deleted": False,
+        **scope_query(user_id, workspace_id),
+    }
 
     query: dict[str, object] = {
         **scope,

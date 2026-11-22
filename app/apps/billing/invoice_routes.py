@@ -14,6 +14,7 @@ from .invoice_schemas import (
     InvoiceStatus,
 )
 from .invoice_services import issue_monthly_invoices
+from .run_lock import InvoiceRunBusy
 
 
 class InvoiceRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
@@ -108,10 +109,17 @@ class InvoiceRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             raise BaseHTTPException(
                 403, "forbidden", "Invoices can be issued only for your own tenant"
             )
-        result = await issue_monthly_invoices(
-            tenant_id=user.tenant_id,
-            force=True,
-        )
+        try:
+            result = await issue_monthly_invoices(
+                tenant_id=user.tenant_id,
+                force=True,
+            )
+        except InvoiceRunBusy:
+            raise BaseHTTPException(
+                409,
+                "invoice_run_in_progress",
+                "An invoice run is already in progress; retry later",
+            ) from None
         return InvoiceIssueResponse.model_validate(result)
 
 
