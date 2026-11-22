@@ -55,7 +55,7 @@ async def prepaid_leftover(
     query: dict[str, object] = {
         **scope,
         "status": "active",
-        "start_at": {"$lt": now},
+        "start_at": {"$lte": now},
         "acquisition_type": {"$in": list(AcquisitionType.normal_types())},
         "bundles.asset": asset,
         "$and": [expire_clause, mongo_variant_hint(variant)],
@@ -108,8 +108,13 @@ async def debt_by_enrollment(
     user_id: str | None = None,
     workspace_id: str | None = None,
     variant: str | None = None,
+    fresh: bool = False,
 ) -> list[tuple[Enrollment, Decimal]]:
-    """Each unpaid borrowed enrollment in scope with its unsettled debt."""
+    """
+    Each unpaid borrowed enrollment in scope with its unsettled debt.
+
+    ``fresh`` reads the database, not the cache (an invoice run writes from it).
+    """
     scope: dict[str, object] = {"tenant_id": tenant_id, "is_deleted": False}
     if workspace_id:
         scope["workspace_id"] = workspace_id
@@ -128,7 +133,7 @@ async def debt_by_enrollment(
         await Enrollment.find(query).to_list(),
         variant,
     )
-    leftovers = await Enrollment.get_leftover_bundles_map(enrollments)
+    leftovers = await Enrollment.get_leftover_bundles_map(enrollments, fresh=fresh)
     return [
         (
             enrollment,
@@ -138,6 +143,27 @@ async def debt_by_enrollment(
         )
         for enrollment in enrollments
     ]
+
+
+async def _overdue_debt_exists(
+    tenant_id: str, user_id: str | None, workspace_id: str | None
+) -> bool:
+    overdue = [
+        enrollment
+        for enrollment in await Enrollment.overdue_enrollments(
+            tenant_id, user_id, workspace_id=workspace_id
+        )
+        if not enrollment.is_deleted
+    ]
+    leftovers = await Enrollment.get_leftover_bundles_map(overdue)
+    for enrollment in overdue:
+        for asset in {bundle.asset for bundle in enrollment.bundles}:
+            owed = await enrollment_debt(
+                enrollment, asset=asset, leftover_bundles=leftovers[enrollment.uid]
+            )
+            if owed > 0:
+                return True
+    return False
 
 
 async def build_billing_snapshot(
@@ -165,11 +191,12 @@ async def build_billing_snapshot(
         )
         debt = max(Decimal(0), debt)
 
-    overdue_enrollments = await Enrollment.overdue_enrollments(
-        tenant_id, user_id, workspace_id=workspace_id
+    # Block usage only when a past-due borrow itself still owes something and
+    # debt remains unsettled. A refunded credit entry owes 0 but stays unpaid
+    # until a payment marks it; past its due date it must not block.
+    has_overdue = debt > 0 and await _overdue_debt_exists(
+        tenant_id, user_id, workspace_id
     )
-    # Block usage only when past-due borrow exists *and* debt remains unsettled.
-    has_overdue = bool(overdue_enrollments) and debt > 0
 
     leftover = max(
         Decimal(0),
@@ -183,15 +210,21 @@ async def build_billing_snapshot(
     )
 
     if postpaid:
-        credit_limit = max(
-            Decimal(0),
-            await resolve_credit_limit(
-                tenant_id,
-                asset=asset,
-                user_id=user_id,
-                workspace_id=workspace_id,
-                variant=variant,
-            ),
+        # Only the assets the tenant lends (coins by default) have credit
+        # headroom; every other asset is paid from what the user has.
+        credit_limit = (
+            max(
+                Decimal(0),
+                await resolve_credit_limit(
+                    tenant_id,
+                    asset=asset,
+                    user_id=user_id,
+                    workspace_id=workspace_id,
+                    variant=variant,
+                ),
+            )
+            if asset in await Configuration.borrowable(tenant_id)
+            else Decimal(0)
         )
         remaining_headroom = max(Decimal(0), credit_limit - debt)
         # create_usage refuses every usage while debt is overdue, so nothing
