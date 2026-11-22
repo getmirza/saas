@@ -117,7 +117,7 @@ async def _settle(
     settled = Decimal(0)
     now = datetime.now()
 
-    leftovers = await Enrollment.get_leftover_bundles_map(borrowed)
+    leftovers = await Enrollment.get_leftover_bundles_map(borrowed, fresh=True)
     for enrollment in borrowed:
         if remaining <= 0:
             break

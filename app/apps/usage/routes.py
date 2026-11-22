@@ -1,22 +1,31 @@
+import logging
 from datetime import datetime
 
 from fastapi import Request
-from fastapi_mongo_base.core.exceptions import BaseHTTPException
+from fastapi.responses import JSONResponse
+from fastapi_mongo_base.core.exceptions import (
+    BaseHTTPException,
+    base_http_exception_handler,
+)
 from fastapi_mongo_base.schemas import PaginatedResponse
 from fastapi_mongo_base.utils import usso_routes
 from pymongo.errors import DuplicateKeyError
 from usso import UserData
 
 from apps.config.models import Configuration
+from apps.enrollment import leftover_cache
 from apps.enrollment.models import Enrollment
 from utils.access import own_ids, require_own_or_scope, require_scope
 from utils.not_found import NotFoundIs404Mixin
 
-from . import usage_lock
+from . import usage_lock, usage_parts
 from .actor import usage_actor
 from .models import Usage
-from .schemas import UsageConsumption, UsageCreateSchema, UsageSchema
+from .refunds import RefundConflictError, plan_reversal, refund_logger
+from .schemas import UsageCreateSchema, UsageSchema
 from .services import record_usage
+
+logger = logging.getLogger(__name__)
 
 
 class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
@@ -156,20 +165,42 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
         postpaid = await Configuration.is_postpaid(user.tenant_id)
         variant = data.variant or None
 
-        item = await record_usage(
-            tenant_id=user.tenant_id,
-            user_id=user_id,
-            asset=data.asset,
-            amount=data.amount,
-            variant=variant,
-            enrollment_id=data.enrollment_id,
-            meta_data=data.meta_data,
-            borrow=borrow or postpaid,
-            workspace_id=workspace_id,
-            idempotency_key=data.idempotency_key,
-            actor_type=actor_type,
-            actor_id=actor_id,
-        )
+        # A part of an operation pays only what the operation's other parts
+        # have not paid (see usage_parts).
+        if data.operation_key:
+            # Only a service may tie a usage to an operation: a person could
+            # name a real operation with made-up units and make it free.
+            require_scope(
+                user,
+                self.resource_path,
+                "create",
+                user_id=user_id,
+                workspace_id=workspace_id,
+            )
+        part = await usage_parts.price(user.tenant_id, user_id, data)
+        if part.covered:
+            return JSONResponse(part.covered_body(user.tenant_id, user_id, data))
+        try:
+            item = await record_usage(
+                tenant_id=user.tenant_id,
+                user_id=user_id,
+                asset=data.asset,
+                amount=part.amount,
+                variant=variant,
+                enrollment_id=data.enrollment_id,
+                meta_data=part.meta_data,
+                borrow=borrow or postpaid,
+                workspace_id=workspace_id,
+                idempotency_key=data.idempotency_key,
+                actor_type=actor_type,
+                actor_id=actor_id,
+            )
+        except BaseException:
+            # A charge whose usage is not recorded must not stay in the
+            # operation (its units would count as paid). If the usage was
+            # saved after all, the retry with the same key counts it again.
+            await part.release()
+            raise
         return item
 
     def _require_cancel_permission(self, user: UserData, item: Usage) -> None:
@@ -232,11 +263,37 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
         cancel_key = f"cancel:{item.uid}"
         # A refund rewrites leftovers too, so it waits for usages on the same
         # coins (and they for it) instead of racing them.
-        lock_keys = {f"{user.tenant_id}:user:{item.user_id}"} | {
-            f"{user.tenant_id}:enrollment:{c.enrollment_id}" for c in item.consumptions
-        }
+        # The workspace key makes a payment by another member of the team (which
+        # holds the workspace key, not this user's) wait too, and so does an
+        # invoice run for the scope (invoice_services).
+        # The user's active packs are locked too: a refund on an expired pack
+        # may go to one of them.
+        lock_keys = (
+            {f"{user.tenant_id}:user:{item.user_id}"}
+            | {
+                f"{user.tenant_id}:enrollment:{c.enrollment_id}"
+                for c in item.consumptions
+            }
+            | await usage_lock.keys_for(
+                user.tenant_id, item.user_id, item.workspace_id, item.asset
+            )
+        )
+        if item.workspace_id:
+            lock_keys.add(f"{user.tenant_id}:workspace:{item.workspace_id}")
+        # A usage can draw from a pack of another billing owner (a personal
+        # usage from a team pack the user bought). If that pack expired, the
+        # refund goes to a pack of THAT owner, so its scope is locked as well.
+        sources = await Enrollment.find({
+            "uid": {"$in": [c.enrollment_id for c in item.consumptions]}
+        }).to_list()
+        for source in sources:
+            lock_keys |= await usage_lock.keys_for(
+                user.tenant_id, source.user_id, source.workspace_id, item.asset
+            )
+            if source.workspace_id:
+                lock_keys.add(f"{user.tenant_id}:workspace:{source.workspace_id}")
         async with usage_lock.hold(lock_keys):
-            return await self._reverse(user, item, cancel_key, cancelled_by)
+            return await self._reverse(user, item, cancel_key, cancelled_by, lock_keys)
 
     @staticmethod
     async def _reverse(
@@ -244,6 +301,7 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
         item: Usage,
         cancel_key: str,
         cancelled_by: tuple[str, str],
+        lock_keys: set[str] | None = None,
     ) -> Usage:
         existing = await Usage.find_one({
             "tenant_id": user.tenant_id,
@@ -251,31 +309,32 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             "is_deleted": False,
         })
         if existing:
+            # A crash after the reversal was saved but before the cache was
+            # settled is repaired here by clearing (never by writing a value).
+            await _clear_or_fail(existing)
             return existing
 
-        cancel_consumptions = []
-        enrollment_ids = [c.enrollment_id for c in item.consumptions]
-        enrollments = await Enrollment.find({
-            "uid": {"$in": enrollment_ids},
-            "is_deleted": False,
-        }).to_list()
-        enrollments_by_id = {e.uid: e for e in enrollments}
-
-        for consumption in item.consumptions:
-            enrollment = enrollments_by_id.get(consumption.enrollment_id)
-            if not enrollment:
-                continue
-            leftover_bundles = await enrollment.get_leftover_bundles()
-            for bundle in leftover_bundles:
-                if bundle.asset == item.asset:
-                    bundle.quota += consumption.amount
-            new_consumption = UsageConsumption(
-                enrollment_id=enrollment.uid,
-                amount=-consumption.amount,
-                leftover_bundles=leftover_bundles,
-                # TODO check if the leftover bundles are correct
+        try:
+            plan = await plan_reversal(
+                tenant_id=user.tenant_id,
+                item=item,
+                cancel_key=cancel_key,
+                lockable=lock_keys,
             )
-            cancel_consumptions.append(new_consumption)
+        except RefundConflictError as error:
+            raise BaseHTTPException(
+                status_code=409, error_code="refund_conflict", message=str(error)
+            ) from error
+        cancel_consumptions = list(plan.lines.values())
+        not_given_back = plan.not_given_back
+
+        if not_given_back:
+            refund_logger().warning(
+                "usage.cancel_not_restored_on_entry usage=%s user=%s entries=%s",
+                item.uid,
+                item.user_id[:8],
+                not_given_back,
+            )
 
         cancel_item = Usage(
             tenant_id=user.tenant_id,
@@ -284,7 +343,9 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             asset=item.asset,
             amount=item.amount,
             variant=item.variant,
-            meta_data=item.meta_data,
+            # Coins already paid, or on an invoice, are not restored on their
+            # entry; the reversal names where they went (wallet, manual credit flag).
+            meta_data=plan.meta_data(item.meta_data),
             # The cancellation is recorded under whoever cancelled, not under
             # whoever sent the original usage.
             actor_type=cancelled_by[0],
@@ -292,6 +353,11 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
             consumptions=cancel_consumptions,
             idempotency_key=cancel_key,
         )
+        # Cleared BEFORE the write: whatever stale value Redis holds for these
+        # entries must not outlive the reversal. If Redis cannot be reached
+        # nothing has been written yet, so the client simply retries.
+        if not await leftover_cache.invalidate(list(plan.lines)):
+            raise _cache_unavailable()
         try:
             await cancel_item.save()
         except DuplicateKeyError:
@@ -301,9 +367,49 @@ class UsageRouter(NotFoundIs404Mixin, usso_routes.AbstractTenantUSSORouter):
                 "is_deleted": False,
             })
             if existing:
+                await _clear_or_fail(existing)
                 return existing
             raise
+        await _clear_or_fail(cancel_item)
         return cancel_item
+
+
+class CacheUnavailableError(BaseHTTPException):
+    """503 with ``Retry-After``: the balance cache could not be cleared."""
+
+    retry_after_seconds = 5
+
+
+def _cache_unavailable() -> CacheUnavailableError:
+    return CacheUnavailableError(
+        status_code=503,
+        error_code="cache_unavailable",
+        message="The balance cache could not be updated; retry the same request",
+    )
+
+
+def cache_unavailable_handler(
+    request: Request, exc: CacheUnavailableError
+) -> JSONResponse:
+    """The usual error body, plus ``Retry-After`` (the base handler has none)."""
+    response = base_http_exception_handler(request, exc)
+    response.headers["Retry-After"] = str(exc.retry_after_seconds)
+    return response
+
+
+async def _clear_or_fail(reversal: Usage) -> None:
+    """
+    Make sure Redis cannot show a balance older than a saved reversal.
+
+    Only ever CLEARS the reversal's entries, never writes a value: a value
+    written now could be older than a later usage whose entry has expired
+    since (the cache refuses an older value only while a newer one is stored),
+    and a replayed cancel would then show, and let a spend use, coins already
+    spent. Readers reload from MongoDB. If Redis cannot be reached the request
+    fails with 503 (retry): the reversal is saved, a retry only repeats this.
+    """
+    if not await leftover_cache.invalidate(list(reversal.leftover_cache_entries())):
+        raise _cache_unavailable()
 
 
 router = UsageRouter().router
