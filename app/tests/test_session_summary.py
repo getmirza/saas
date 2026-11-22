@@ -117,3 +117,45 @@ async def test_a_person_reads_only_their_own(
     assert own.status_code == 200, own.text
     assert float(own.json()["units_left"]) == pytest.approx(60)
     assert theirs.status_code == 403
+
+
+async def test_the_trial_is_flagged_while_it_has_units(
+    api: httpx.AsyncClient,
+) -> None:
+    # The gift's key is "trial:<asset>:<user>" (shop client gift); only that
+    # enrollment, while it still has units, makes the summary say trial.
+    user = a_user()
+    later = datetime.now() + timedelta(days=7)
+    await give(
+        user.uid,
+        SECONDS,
+        3600,
+        expire_at=later,
+        acquisition_type="promotion",
+        idempotency_key=f"trial:{SECONDS}:{user.uid}",
+    )
+
+    result = await summary(api, user.uid)
+
+    assert result["trial"] is True
+
+
+async def test_a_paid_package_is_not_a_trial(api: httpx.AsyncClient) -> None:
+    user = a_user()
+    await give(user.uid, SECONDS, 3600, expire_at=datetime.now() + timedelta(days=30))
+
+    assert (await summary(api, user.uid))["trial"] is False
+
+
+async def test_an_expired_trial_is_not_flagged(api: httpx.AsyncClient) -> None:
+    user = a_user()
+    await give(
+        user.uid,
+        SECONDS,
+        3600,
+        expire_at=datetime.now() - timedelta(days=1),
+        acquisition_type="promotion",
+        idempotency_key=f"trial:{SECONDS}:{user.uid}",
+    )
+
+    assert (await summary(api, user.uid))["trial"] is False
