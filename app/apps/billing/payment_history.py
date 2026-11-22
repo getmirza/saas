@@ -7,6 +7,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from apps.billing.models import PaymentRecord
+from apps.enrollment.billing_scope import scope_query
 from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import AcquisitionType
 from apps.enrollment.variant_matching import (
@@ -30,12 +31,11 @@ def _scope_filter(
     user_id: str | None,
     workspace_id: str | None,
 ) -> dict[str, object]:
-    scope: dict[str, object] = {"tenant_id": tenant_id, "is_deleted": False}
-    if workspace_id:
-        scope["workspace_id"] = workspace_id
-    elif user_id:
-        scope["user_id"] = user_id
-    return scope
+    return {
+        "tenant_id": tenant_id,
+        "is_deleted": False,
+        **scope_query(user_id, workspace_id),
+    }
 
 
 def _as_naive(value: datetime) -> datetime:
