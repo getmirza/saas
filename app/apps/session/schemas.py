@@ -174,3 +174,5 @@ class AssetSummarySchema(BaseModel):
     # Sessions that hold a slot now, and the most that may (None: no limit).
     live_sessions: int = 0
     max_sessions: int | None = None
+    # The one-per-user trial (key "trial:<asset>:<user>") still holds units.
+    trial: bool = False

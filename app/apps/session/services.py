@@ -162,6 +162,7 @@ async def asset_summary(
     expiries = [enrollment.expire_at for enrollment, _ in held]
     # One enrollment without an end: the units never expire.
     expire_at = None if not expiries or None in expiries else max(expiries)
+    trial_key = f"trial:{asset}:{user_id}"
     rules = await asset_rules(tenant_id, asset)
     return AssetSummarySchema(
         asset=asset,
@@ -169,6 +170,7 @@ async def asset_summary(
         expire_at=expire_at,
         live_sessions=await live_sessions(tenant_id, user_id, asset),
         max_sessions=rules.max_sessions,
+        trial=any(enrollment.idempotency_key == trial_key for enrollment, _ in held),
     )
 
 
