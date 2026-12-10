@@ -460,13 +460,15 @@ async def record_usage(
     touch, so concurrent usages for the same coins run one after another and
     each is fully deducted (see usage_lock).
     """
-    keys = await usage_lock.keys_for(tenant_id, user_id, workspace_id, asset)
+    keys = await usage_lock.keys_for(
+        tenant_id, user_id, workspace_id, asset, drawable=True
+    )
     for _ in range(5):  # enrollments appearing on every try is not normal
         async with usage_lock.hold(keys):
             # An enrollment created after the keys were read would not be
             # covered; read again under the leases and widen if needed.
             current = await usage_lock.keys_for(
-                tenant_id, user_id, workspace_id, asset
+                tenant_id, user_id, workspace_id, asset, drawable=True
             )
             if current <= keys:
                 item = await create_usage(

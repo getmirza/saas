@@ -92,7 +92,12 @@ async def hold(keys: Iterable[str]) -> AsyncGenerator[None]:
 
 
 async def keys_for(
-    tenant_id: str, user_id: str, workspace_id: str | None, asset: str
+    tenant_id: str,
+    user_id: str,
+    workspace_id: str | None,
+    asset: str,
+    *,
+    drawable: bool = False,
 ) -> set[str]:
     """
     Every key a usage for this user/workspace may touch.
@@ -101,6 +106,17 @@ async def keys_for(
     user (create_usage), so both scopes and every active enrollment in them
     are covered. Enrollment keys catch two scopes sharing one enrollment, e.g.
     a team pack bought by one member and used by another.
+
+    ``drawable=True`` (a new usage) skips enrollments with nothing left of
+    ``asset``: a usage cannot draw from them, so it need not lock them. On a
+    postpaid tenant each usage past the user's coins opens a credit entry that
+    is used up at birth but stays active for 30 minutes; locking each one made
+    a steady caller lock hundreds of keys per usage and time out (SAAS-C).
+    Refunds keep the full set, since they may write to a used-up pack, and
+    also hold the user key of each pack's owner: that owner's usages no longer
+    lock the empty pack, so the user key is what makes them wait (a team pack
+    is also drawn by its buyer's personal usages). record_usage re-reads these
+    keys under its leases, so a pack that gains coins is locked before a draw.
     """
     keys = {f"{tenant_id}:user:{user_id}"}
     scopes: list[dict[str, str]] = [{"user_id": user_id}]
@@ -111,6 +127,19 @@ async def keys_for(
         query = Enrollment.get_active_enrollments_base_query(
             tenant_id=tenant_id, asset=asset, **scope
         )
-        for enrollment in await Enrollment.find(query).to_list():
+        enrollments = await Enrollment.find(query).to_list()
+        if drawable and enrollments:
+            # One aggregation, from the database (not the cache).
+            leftovers = await Enrollment.get_leftover_bundles_map(
+                enrollments, fresh=True
+            )
+            enrollments = [
+                e
+                for e in enrollments
+                if any(b.asset == asset and b.quota > 0 for b in leftovers[e.uid])
+            ]
+        for enrollment in enrollments:
             keys.add(f"{tenant_id}:enrollment:{enrollment.uid}")
+            if not drawable and enrollment.user_id:
+                keys.add(f"{tenant_id}:user:{enrollment.user_id}")
     return keys
