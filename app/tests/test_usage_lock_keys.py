@@ -110,3 +110,32 @@ async def test_a_pack_with_coins_left_is_still_locked(tenant: str) -> None:
     keys = await usage_lock.keys_for(tenant, user_id, None, "coin", drawable=True)
 
     assert f"{tenant}:enrollment:{pack.uid}" in keys
+
+
+async def test_a_refund_waits_for_the_buyer_of_an_empty_team_pack(
+    tenant: str,
+) -> None:
+    """
+    A refund may move coins into an empty team pack. The member who bought it
+    can draw from it in a personal usage, which no longer locks the empty
+    pack, so the refund must hold that member's key.
+    """
+    buyer, member = f"user-{uuid4()}", f"user-{uuid4()}"
+    workspace = f"ws-{uuid4()}"
+    await Enrollment(
+        tenant_id=tenant,
+        user_id=buyer,
+        workspace_id=workspace,
+        status="active",
+        price=0,
+        acquisition_type="gifted",
+        start_at=datetime.now() - timedelta(minutes=1),
+        bundles=[{"asset": "coin", "quota": Decimal("0")}],
+    ).save()
+
+    buyers_usage = await usage_lock.keys_for(
+        tenant, buyer, None, "coin", drawable=True
+    )
+    refund = await usage_lock.keys_for(tenant, member, workspace, "coin")
+
+    assert refund & buyers_usage
