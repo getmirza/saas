@@ -2,10 +2,10 @@ FROM ghcr.io/astral-sh/uv:python3.13-bookworm-slim AS fast-uv
 
 WORKDIR /app
 
-COPY pyproject.toml pyproject.toml
+COPY pyproject.toml constraints.txt ./
 
 # RUN uv sync --no-dev --no-cache --no-install-project
-RUN uv pip install --system --no-cache-dir .
+RUN uv pip install --system --no-cache-dir -c constraints.txt .
 
 
 FROM python:3.13-slim AS fast-server
