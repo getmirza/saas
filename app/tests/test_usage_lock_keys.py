@@ -133,9 +133,7 @@ async def test_a_refund_waits_for_the_buyer_of_an_empty_team_pack(
         bundles=[{"asset": "coin", "quota": Decimal("0")}],
     ).save()
 
-    buyers_usage = await usage_lock.keys_for(
-        tenant, buyer, None, "coin", drawable=True
-    )
+    buyers_usage = await usage_lock.keys_for(tenant, buyer, None, "coin", drawable=True)
     refund = await usage_lock.keys_for(tenant, member, workspace, "coin")
 
     assert refund & buyers_usage
