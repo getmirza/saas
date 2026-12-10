@@ -29,6 +29,7 @@ from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from pymongo.errors import DuplicateKeyError
 
 from apps.enrollment.models import Enrollment
+from apps.enrollment.schemas import AcquisitionType
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +102,12 @@ async def keys_for(
     user (create_usage), so both scopes and every active enrollment in them
     are covered. Enrollment keys catch two scopes sharing one enrollment, e.g.
     a team pack bought by one member and used by another.
+
+    Credit (borrowed) entries are left out: each is opened by the one usage
+    that spends it in full, and a refund closes it, so no later usage draws
+    from it. Locking them only made every busy postpaid account's key set
+    grow with each charge, and a waiting charge saw a new key on every try
+    and failed with 503 (SAAS-D). A cancel locks the entries it touches itself.
     """
     keys = {f"{tenant_id}:user:{user_id}"}
     scopes: list[dict[str, str]] = [{"user_id": user_id}]
@@ -111,6 +118,7 @@ async def keys_for(
         query = Enrollment.get_active_enrollments_base_query(
             tenant_id=tenant_id, asset=asset, **scope
         )
+        query["acquisition_type"] = {"$ne": AcquisitionType.borrowed}
         for enrollment in await Enrollment.find(query).to_list():
             keys.add(f"{tenant_id}:enrollment:{enrollment.uid}")
     return keys

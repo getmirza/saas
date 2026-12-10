@@ -11,6 +11,7 @@ Step A-2 of docs/finance/PLAN_2026-10.md (saas rows).
 
 import asyncio
 from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from decimal import Decimal
 from uuid import uuid4
@@ -213,6 +214,41 @@ async def test_concurrent_borrows_are_both_recorded_as_debt(
     assert [r.status_code for r in responses] == [201, 201]
     debt = await outstanding_debt(tenant_id=tenant, user_id=user_id, asset="coin")
     assert debt == Decimal("5")
+
+
+async def test_a_borrow_is_not_blocked_by_peers_that_keep_borrowing(
+    tenant: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Production, SAAS-D: one postpaid account sent many small charges at once.
+    Each charge opens a new credit entry, so a waiting charge saw a new lock
+    key on every try and gave up with 503 "keep changing".
+    """
+    from apps.enrollment.services import borrow_enrollment
+    from apps.usage import usage_lock
+    from apps.usage.services import record_usage
+
+    user_id = f"user-{uuid4()}"
+    original_hold = usage_lock.hold
+
+    @asynccontextmanager
+    async def hold_after_a_peer(keys: object) -> AsyncGenerator[None]:
+        # A peer charge for the same user finishes just before we get the
+        # leases, every time (what a busy account does).
+        await borrow_enrollment(tenant, user_id, "coin", Decimal(1))
+        async with original_hold(keys):
+            yield
+
+    monkeypatch.setattr(usage_lock, "hold", hold_after_a_peer)
+
+    # When: a charge with no coins left is recorded.
+    usage = await record_usage(
+        tenant_id=tenant, user_id=user_id, asset="coin", amount=Decimal(1), borrow=True
+    )
+
+    # Then: it is saved on the first try, as debt.
+    assert usage.id is not None
+    assert sum(c.amount for c in usage.consumptions) == Decimal(1)
 
 
 # 3. Invoices --------------------------------------------------------------
