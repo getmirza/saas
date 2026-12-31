@@ -4,6 +4,7 @@ from decimal import Decimal
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
 
 from apps.config.models import Configuration
+from apps.enrollment.balance_row import BalanceRow
 from apps.enrollment.billing_scope import resolve_billing_scope
 from apps.enrollment.billing_snapshot import build_billing_snapshot
 from apps.enrollment.models import Enrollment
@@ -112,11 +113,11 @@ async def use_freemium_quota(
 
 
 async def use_enrollment_quota(
-    enrollment: Enrollment,
+    enrollment: Enrollment | BalanceRow,
     asset: str,
     amount: Decimal,
     leftover_bundles: list[Bundle] | None = None,
-) -> tuple[Enrollment, Decimal, list[Bundle]]:
+) -> tuple[Enrollment | BalanceRow, Decimal, list[Bundle]]:
     """
     Use a specified quota from the enrollment's leftover bundles for a given asset.
 
@@ -165,7 +166,7 @@ async def select_enrollment(
     workspace_id: str | None = None,
     allow_trial: bool = False,
     exclude_ids: set[str] | None = None,
-) -> tuple[list[tuple[Enrollment, Decimal]], Decimal]:
+) -> tuple[list[tuple[BalanceRow, Decimal, list[Bundle]]], Decimal]:
     residual = amount
     selected_enrollments = []
 
@@ -260,7 +261,7 @@ async def drawable_pool(
     *,
     workspace_id: str | None = None,
     variant: str | None = None,
-) -> list[tuple[Enrollment, Decimal]]:
+) -> list[tuple[BalanceRow, Decimal]]:
     """Return the enrollments ``drawable_units`` counts, with what each has left."""
     everything = Decimal("Infinity")
     pool, _ = await select_enrollment(

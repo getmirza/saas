@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import Decimal
 
+from apps.enrollment.balance_row import BalanceRow
 from apps.enrollment.billing_scope import lock_keys, scope_query
 from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import AcquisitionType, Bundle
@@ -16,14 +17,14 @@ def _variant_clause(variant: str | None) -> dict[str, object]:
     return {"variant": variant}
 
 
-def _settled_debt(enrollment: Enrollment) -> Decimal:
+def _settled_debt(enrollment: Enrollment | BalanceRow) -> Decimal:
     meta = enrollment.meta_data or {}
     raw = meta.get("settled_debt", "0")
     return Decimal(str(raw))
 
 
 async def enrollment_debt(
-    enrollment: Enrollment,
+    enrollment: Enrollment | BalanceRow,
     *,
     asset: str,
     leftover_bundles: list[Bundle] | None = None,

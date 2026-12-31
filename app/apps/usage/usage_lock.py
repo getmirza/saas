@@ -13,6 +13,11 @@ in the ``usage_locks`` collection, expire on their own after
 waiter gives up after ``USAGE_LOCK_WAIT_SECONDS`` with a retryable 503. The wait
 is longer than the lease, so a dead holder never makes a waiter fail.
 
+Within one process the waiters of a key first stand in a fair queue (an
+``asyncio.Lock``), so one of them polls MongoDB instead of all of them, and
+the first to come is the first served: with polling alone an unlucky usage
+lost every race until it timed out (GlitchTip 624, 2026-12-31).
+
 MongoDB is the only store used, so this works whether or not Redis is up.
 """
 
@@ -24,6 +29,7 @@ from collections.abc import AsyncGenerator, Iterable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
 from pymongo.errors import DuplicateKeyError
@@ -62,33 +68,53 @@ async def _try_acquire(key: str, token: str) -> bool:
     return True
 
 
+# One queue per key; it disappears with its last holder or waiter.
+_queues: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
+def _busy(key: str) -> BaseHTTPException:
+    logger.warning(
+        "usage lock wait timed out",
+        extra={"lock_key": key, "wait_seconds": WAIT_SECONDS},
+    )
+    return BaseHTTPException(
+        status_code=503,
+        error_code="usage_busy",
+        message="A usage for the same coins is in progress; retry",
+    )
+
+
 @asynccontextmanager
 async def hold(keys: Iterable[str]) -> AsyncGenerator[None]:
     """Hold every lease in ``keys`` for the duration of the block."""
     token = uuid4().hex
     held: list[str] = []
+    queued: list[asyncio.Lock] = []
     deadline = time.monotonic() + WAIT_SECONDS
     try:
         for key in sorted(set(keys)):
+            queue = _queues.setdefault(key, asyncio.Lock())
+            try:
+                async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+                    await queue.acquire()
+            except TimeoutError:
+                raise _busy(key) from None
+            queued.append(queue)
             delay = 0.01
             while not await _try_acquire(key, token):
                 if time.monotonic() >= deadline:
-                    logger.warning(
-                        "usage lock wait timed out",
-                        extra={"lock_key": key, "wait_seconds": WAIT_SECONDS},
-                    )
-                    raise BaseHTTPException(
-                        status_code=503,
-                        error_code="usage_busy",
-                        message="A usage for the same coins is in progress; retry",
-                    )
+                    raise _busy(key)
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 0.2)
             held.append(key)
         yield
     finally:
-        if held:
-            await _collection().delete_many({"_id": {"$in": held}, "token": token})
+        try:
+            if held:
+                await _collection().delete_many({"_id": {"$in": held}, "token": token})
+        finally:
+            for queue in queued:
+                queue.release()
 
 
 async def keys_for(
@@ -127,7 +153,7 @@ async def keys_for(
         query = Enrollment.get_active_enrollments_base_query(
             tenant_id=tenant_id, asset=asset, **scope
         )
-        enrollments = await Enrollment.find(query).to_list()
+        enrollments = await Enrollment.balance_rows(query)
         if drawable and enrollments:
             # One aggregation, from the database (not the cache).
             leftovers = await Enrollment.get_leftover_bundles_map(

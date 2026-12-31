@@ -11,6 +11,7 @@ usages started failing with 503 "A usage for the same coins is in progress"
 and "The coins for this usage keep changing".
 """
 
+import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
@@ -18,6 +19,7 @@ from decimal import Decimal
 from uuid import uuid4
 
 import pytest
+from fastapi_mongo_base.core.exceptions import BaseHTTPException
 
 from apps.config.models import Configuration
 from apps.enrollment.models import Enrollment
@@ -137,3 +139,35 @@ async def test_a_refund_waits_for_the_buyer_of_an_empty_team_pack(
     refund = await usage_lock.keys_for(tenant, member, workspace, "coin")
 
     assert refund & buyers_usage
+
+
+async def test_waiters_are_served_in_the_order_they_came() -> None:
+    key, order = f"queue-{uuid4()}", []
+
+    async def use(number: int) -> None:
+        async with usage_lock.hold({key}):
+            order.append(number)
+            await asyncio.sleep(0.02)
+
+    tasks = []
+    for number in range(8):
+        tasks.append(asyncio.create_task(use(number)))
+        await asyncio.sleep(0.002)
+    await asyncio.gather(*tasks)
+
+    assert order == list(range(8))
+
+
+async def test_a_waiter_that_gives_up_leaves_the_queue_usable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = f"queue-{uuid4()}"
+    monkeypatch.setattr(usage_lock, "WAIT_SECONDS", 0.05)
+    async with usage_lock.hold({key}):
+        with pytest.raises(BaseHTTPException) as refused:
+            async with usage_lock.hold({key}):
+                pass
+    assert refused.value.error_code == "usage_busy"
+
+    async with usage_lock.hold({key}):
+        pass
