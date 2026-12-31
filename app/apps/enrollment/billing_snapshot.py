@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 from decimal import Decimal
 from typing import Literal
@@ -7,6 +8,7 @@ from typing import Literal
 from apps.billing.credit_limit import resolve_credit_limit
 from apps.billing.settlement import enrollment_debt
 from apps.config.models import Configuration
+from apps.enrollment.balance_row import BalanceRow
 from apps.enrollment.billing_scope import scope_query
 from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import AcquisitionType, QuotasResponseSchema
@@ -16,10 +18,10 @@ from apps.enrollment.variant_matching import (
 )
 
 
-def _filter_enrollments_by_variant(
-    enrollments: list[Enrollment],
+def _filter_enrollments_by_variant[T: (Enrollment, BalanceRow)](
+    enrollments: Sequence[T],
     variant: str | None,
-) -> list[Enrollment]:
+) -> list[T]:
     if variant is None or variant == "":
         return [
             e
@@ -67,7 +69,7 @@ async def prepaid_leftover(
     }
 
     enrollments = _filter_enrollments_by_variant(
-        await Enrollment.find(query).to_list(),
+        await Enrollment.balance_rows(query),
         variant,
     )
     enrollments = [
@@ -97,15 +99,45 @@ async def outstanding_debt(
     fresh: bool = True,
 ) -> Decimal:
     """Unsettled consumption on borrowed enrollments (``fresh``: from MongoDB)."""
-    debts = await debt_by_enrollment(
-        tenant_id=tenant_id,
-        asset=asset,
-        user_id=user_id,
-        workspace_id=workspace_id,
-        variant=variant,
-        fresh=fresh,
+    query = _unpaid_debt_query(tenant_id, asset, user_id, workspace_id, variant)
+    rows = _filter_enrollments_by_variant(
+        await Enrollment.balance_rows(query), variant
     )
+    debts = await _debts(rows, asset, fresh=fresh)
     return sum((debt for _, debt in debts), Decimal(0))
+
+
+def _unpaid_debt_query(
+    tenant_id: str,
+    asset: str,
+    user_id: str | None,
+    workspace_id: str | None,
+    variant: str | None,
+) -> dict[str, object]:
+    return {
+        "tenant_id": tenant_id,
+        "is_deleted": False,
+        **scope_query(user_id, workspace_id),
+        "acquisition_type": AcquisitionType.borrowed,
+        "paid_at": {"$in": [None, False]},
+        "bundles.asset": asset,
+        "$and": [mongo_variant_hint(variant)],
+    }
+
+
+async def _debts[T: (Enrollment, BalanceRow)](
+    rows: Sequence[T], asset: str, *, fresh: bool
+) -> list[tuple[T, Decimal]]:
+    leftovers = await Enrollment.get_leftover_bundles_map(rows, fresh=fresh)
+    return [
+        (
+            row,
+            await enrollment_debt(
+                row, asset=asset, leftover_bundles=leftovers[row.uid]
+            ),
+        )
+        for row in rows
+    ]
 
 
 async def debt_by_enrollment(
@@ -123,34 +155,11 @@ async def debt_by_enrollment(
     ``fresh`` (the default) reads the database: a credit decision or an invoice
     run writes from it. Display passes ``fresh=False``.
     """
-    scope: dict[str, object] = {
-        "tenant_id": tenant_id,
-        "is_deleted": False,
-        **scope_query(user_id, workspace_id),
-    }
-
-    query: dict[str, object] = {
-        **scope,
-        "acquisition_type": AcquisitionType.borrowed,
-        "paid_at": {"$in": [None, False]},
-        "bundles.asset": asset,
-        "$and": [mongo_variant_hint(variant)],
-    }
-
+    query = _unpaid_debt_query(tenant_id, asset, user_id, workspace_id, variant)
     enrollments = _filter_enrollments_by_variant(
-        await Enrollment.find(query).to_list(),
-        variant,
+        await Enrollment.find(query).to_list(), variant
     )
-    leftovers = await Enrollment.get_leftover_bundles_map(enrollments, fresh=fresh)
-    return [
-        (
-            enrollment,
-            await enrollment_debt(
-                enrollment, asset=asset, leftover_bundles=leftovers[enrollment.uid]
-            ),
-        )
-        for enrollment in enrollments
-    ]
+    return await _debts(enrollments, asset, fresh=fresh)
 
 
 async def _overdue_debt_exists(

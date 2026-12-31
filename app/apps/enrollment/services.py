@@ -1,9 +1,8 @@
 from datetime import datetime, timedelta
 from decimal import Decimal
 
-from pymongo import ASCENDING, DESCENDING
-
 from apps.config.models import Configuration
+from apps.enrollment.balance_row import BalanceRow
 from apps.enrollment.models import Enrollment
 from apps.enrollment.schemas import AcquisitionType, Bundle
 from apps.enrollment.variant_matching import (
@@ -19,7 +18,7 @@ async def get_active_enrollments(
     workspace_id: str | None = None,
     variant: str | None = None,
     enrollment_id: str | None = None,
-) -> list[Enrollment]:
+) -> list[BalanceRow]:
     base_query = Enrollment.get_active_enrollments_base_query(
         tenant_id=tenant_id,
         user_id=user_id,
@@ -29,39 +28,7 @@ async def get_active_enrollments(
         enrollment_id=enrollment_id,
     )
 
-    pipeline = [
-        {"$match": base_query},
-        {
-            "$addFields": {
-                "expiry_sort": {"$ifNull": ["$expire_at", datetime(9999, 12, 31)]}
-            }
-        },
-        {"$sort": {"variant": DESCENDING, "expiry_sort": ASCENDING}},
-        # {
-        #     "$addFields": {
-        #         "expire_at_null": {
-        #             "$cond": {
-        #                 "if": {"$eq": ["$expire_at", None]},
-        #                 "then": 1,
-        #                 "else": 0,
-        #             }
-        #         }
-        #     }
-        # },
-        # {
-        #     "$sort": {
-        #         "variant": DESCENDING,  # Sort by variant
-        #         # Sort nulls last (1 for null, 0 for non-null)
-        #         "expire_at_null": ASCENDING,
-        #         "expire_at": ASCENDING,  # Sort by expire_at for non-null values
-        #     }
-        # },
-    ]
-
-    # pipeline_result: list[dict] = await Enrollment.aggregate(pipeline).to_list()
-    active_enrollments = [
-        Enrollment(**record) async for record in Enrollment.aggregate(pipeline)
-    ]
+    active_enrollments = await Enrollment.balance_rows(base_query)
 
     if variant is None or variant == "":
         active_enrollments = [
@@ -74,11 +41,13 @@ async def get_active_enrollments(
             if enrollment_matches_consumption(e.variant, variant)
         ]
 
-    def _sort_key(enrollment: Enrollment) -> tuple[int, int, datetime]:
+    def _sort_key(enrollment: BalanceRow) -> tuple[int, int, datetime]:
         expiry = enrollment.expire_at or datetime(9999, 12, 31)
         tier, tie = variant_specificity(enrollment.variant)
         return tier, tie, expiry
 
+    # Equal keys (two wildcards of one length): the variant decides, Z to A.
+    active_enrollments.sort(key=lambda e: e.variant or "", reverse=True)
     active_enrollments.sort(key=_sort_key)
 
     return active_enrollments

@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from datetime import datetime
 from decimal import Decimal
 from typing import ClassVar, Self
@@ -7,6 +8,7 @@ from fastapi_mongo_base.models import TenantUserEntity
 from pymongo import ASCENDING, IndexModel
 
 from . import leftover_cache
+from .balance_row import BalanceRow
 from .billing_scope import scope_query
 from .schemas import AcquisitionType, Bundle, EnrollmentSchema
 
@@ -68,12 +70,18 @@ class Enrollment(EnrollmentSchema, TenantUserEntity):
 
         return query
 
+    @classmethod
+    async def balance_rows(cls, query: dict) -> list[BalanceRow]:
+        """The enrollments of ``query`` as light read-only rows (see balance_row)."""
+        cursor = cls.get_pymongo_collection().find(query, BalanceRow.projection())
+        return [BalanceRow.from_document(row) for row in await cursor.to_list(None)]
+
     async def get_leftover_bundles(self, *, fresh: bool = False) -> list[Bundle]:
         return (await self.get_leftover_bundles_map([self], fresh=fresh))[self.uid]
 
     @classmethod
     async def get_leftover_bundles_map(
-        cls, enrollments: list[Self], *, fresh: bool = False
+        cls, enrollments: Sequence[Self | BalanceRow], *, fresh: bool = False
     ) -> dict[str, list[Bundle]]:
         """
         Leftover bundles for many enrollments without per-enrollment queries.
@@ -174,7 +182,7 @@ class Enrollment(EnrollmentSchema, TenantUserEntity):
         tenant_id: str,
         user_id: str | None = None,
         workspace_id: str | None = None,
-    ) -> list[Self]:
+    ) -> list[BalanceRow]:
         now = datetime.now()
         query = {
             "tenant_id": tenant_id,
@@ -185,7 +193,7 @@ class Enrollment(EnrollmentSchema, TenantUserEntity):
             "paid_at": {"$in": [None, False]},
         }
         query.update(scope_query(user_id, workspace_id))
-        return await cls.find(query).to_list()
+        return await cls.balance_rows(query)
 
     @classmethod
     async def quotas(
